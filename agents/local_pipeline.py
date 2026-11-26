@@ -1619,6 +1619,7 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
     d_ego = -(L_max - 0.5 - k_ego) * 3.5
     rep = []
     ego_hit_moving = (not third and t_crash is not None and ev.get("type") == "collision" and spec["ego"].get("behavior") != "stopped")
+    has_collision_ev = (t_crash is not None and ev.get("type") == "collision")
     is_crossroad = (spec.get("road") or {}).get("type") == "crossroad"
     occ_skip_ids = set()
     keep_b_pre = []
@@ -1683,7 +1684,7 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
     for tr in tracks:
         if tr["id"] in skip or tr["id"] in occ_skip_ids or tr["last_t"] < t_v0:
             continue
-        if ego_hit_moving and float(tr.get("first_t", 0.0)) > float(t_crash) + 0.8:
+        if (ego_hit_moving or has_collision_ev) and float(tr.get("first_t", 0.0)) > float(t_crash) + 0.3:
             continue
         dur_tr = float(tr["last_t"]) - float(tr["first_t"])
         v_tr_med = float(np.median([abs(v) for v in tr["v"]])) if tr.get("v") else 0.0
@@ -1691,10 +1692,22 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             continue
         from agents import traj_smoothing
         kind = tr["kind"]
+        if kind == "turning" and not is_crossroad and tr.get("s") and tr.get("d"):
+            # Far-field perspective curve drift can mislabel a straight-driving car (e.g. Video 2 r28) as 'turning';
+            # if it drives >= 25 m longitudinally with tight near-field lateral variance, keep it lane-following.
+            s_arr, d_arr = tr["s"], tr["d"]
+            s_span_tr = max(s_arr) - min(s_arr)
+            half_n = max(3, len(d_arr) // 2)
+            first_d_span = max(d_arr[:half_n]) - min(d_arr[:half_n])
+            if s_span_tr >= 25.0 and v_tr_med >= 3.5 and first_d_span < 2.2:
+                kind = "same" if (s_arr[-1] > s_arr[0]) else "oncoming"
         if kind == "oncoming" and not is_crossroad:
             lat_med = d_ego + float(np.median(tr["d"])) * k_d
+            tail_d = tr["d"][max(0, (3 * len(tr["d"])) // 4):]
+            lat_near = d_ego + float(np.median(tail_d)) * k_d if tail_d else lat_med
             v_med = float(np.median([abs(v) for v in tr["v"]])) if tr.get("v") else 0.0
-            if spec["road"].get("one_way") or (lat_med < -1.0 and v_med < 10.0):
+            s_span_tr = (max(tr["s"]) - min(tr["s"])) if tr.get("s") else 0.0
+            if spec["road"].get("one_way") or (lat_med < -1.0 and lat_near < -0.5 and v_med < 10.0 and s_span_tr < 20.0):
                 kind = "parked"
         d_s = [float(x) for x in traj_smoothing.smooth_offsets(tr["d"], window=9)]   # detection jitter across the road
         pts = list(zip(tr["t"], tr["s"], d_s))[::5]

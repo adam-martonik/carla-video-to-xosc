@@ -275,6 +275,13 @@ def normalize(obj):
         }
         if a.get("type_confidence") is not None:
             act["type_confidence"] = round(_num(a.get("type_confidence"), 0.0, 1.0, 0.5), 3)
+        if a.get("occluder"):
+            act["occluder"] = True
+        if a.get("track_id") is not None:
+            try:
+                act["track_id"] = int(a["track_id"])
+            except (TypeError, ValueError):
+                pass
         m = a.get("measured")
         if isinstance(m, dict):
             meas = {"speed_kmh": _num(m.get("speed_kmh"), 0.0, 130.0, 20.0),

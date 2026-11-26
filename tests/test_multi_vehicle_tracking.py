@@ -523,6 +523,230 @@ class TestMultiVehicleTracking(unittest.TestCase):
             self.assertIsNotNone(adapt)
             self.assertAlmostEqual(adapt["start_delay_s"], 2.5, delta=0.2)
 
+    def test_video2_rejects_post_crash_random_spawn_and_recovers_real_onroad_traffic(self):
+        from agents import local_pipeline
+        # 1) apply_replay drops post-crash tracks across all collision scenarios, preserves real moving oncoming
+        # cars (r44), and fixes far-field perspective-drift 'turning' tracks (r28) back to lane-following 'same'.
+        spec, _ = scene_spec.normalize({
+            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "ego": {"lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
+            "actors": [
+                {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 6.5,
+                 "speed_kmh": 20.0, "behavior": "turning_left", "color": "brown"},
+                {"id": "c2", "type": "van", "relation": "behind", "lane": "right", "distance_m": 7.0,
+                 "speed_kmh": 50.0, "behavior": "driving", "color": "brown"},
+                {"id": "b1", "type": "car", "relation": "ahead", "lane": "same", "distance_m": 9.7,
+                 "speed_kmh": 0.0, "behavior": "stopped", "color": "white"},
+            ],
+            "event": {"type": "collision", "actor_id": "c1", "actor2_id": "c2", "time_s": 14.2},
+        })
+        spec["actors"][0]["track_id"] = 14
+        spec["actors"][1]["track_id"] = 46
+        spec["actors"][2]["track_id"] = 9
+        t_v0 = 6.2
+        tracks = [
+            {"id": 9, "raw_ids": [9], "type": "car", "color": "white", "kind": "parked",
+             "t": [6.2, 14.2], "s": [7.9, 6.6], "z": [7.9, 6.6], "d": [0.1, 0.1], "v": [0.0, 0.0], "first_t": 6.2, "last_t": 14.2},
+            {"id": 14, "raw_ids": [14], "type": "car", "color": "brown", "kind": "turning",
+             "t": [6.2, 14.2], "s": [10.7, 2.9], "z": [10.7, 2.9], "d": [6.1, -2.5], "v": [2.0, 2.0], "first_t": 6.2, "last_t": 14.2},
+            {"id": 46, "raw_ids": [46], "type": "van", "color": "brown", "kind": "same",
+             "t": [14.2, 15.0], "s": [6.0, 12.0], "z": [6.0, 12.0], "d": [-6.0, -6.0], "v": [13.0, 13.0], "first_t": 14.2, "last_t": 15.0},
+            # Real straight right-lane car mislabeled 'turning' by far-field drift
+            {"id": 28, "raw_ids": [28], "type": "suv", "color": "black", "kind": "turning",
+             "t": [7.8, 9.8, 11.8, 13.8, 15.3], "s": [4.4, 16.0, 28.0, 40.0, 51.4], "z": [4.4, 16.0, 28.0, 40.0, 51.4],
+             "d": [-4.8, -4.4, -4.1, -12.0, -24.0], "v": [6.6, 6.6, 6.6, 6.6, 6.6], "first_t": 7.8, "last_t": 15.3},
+            # Real far-field oncoming car approaching from 54.5 m -> 6.0 m
+            {"id": 44, "raw_ids": [44], "type": "car", "color": "black", "kind": "oncoming",
+             "t": [13.8, 15.0, 16.5, 18.0, 19.3], "s": [54.5, 42.0, 28.0, 15.0, 6.0], "z": [54.5, 42.0, 28.0, 15.0, 6.0],
+             "d": [-3.8, -3.6, -1.5, 2.4, 3.2], "v": [-10.0, -10.0, -10.0, -10.0, -10.0], "first_t": 13.8, "last_t": 19.3},
+            # Late post-crash spawn track (t_first = 14.8 > 14.2 + 0.3) -> must be dropped
+            {"id": 51, "raw_ids": [51], "type": "car", "color": "white", "kind": "crossing",
+             "t": [14.8, 16.0], "s": [18.0, 18.2], "z": [18.0, 18.2], "d": [2.0, 4.0], "v": [2.0, 2.0], "first_t": 14.8, "last_t": 16.0},
+            # Late mid-road free-path jitter track (sim t = 6.7 s) -> must be rejected by scene_builder
+            {"id": 37, "raw_ids": [37], "type": "car", "color": "white", "kind": "crossing",
+             "t": [12.9, 14.5], "s": [19.0, 19.1], "z": [19.0, 19.1], "d": [17.1, 7.4], "v": [2.9, 2.9], "first_t": 12.9, "last_t": 14.5},
+        ]
+        local_pipeline.apply_replay(spec, {"tracks": tracks, "lane_samples": [], "t_v0": t_v0}, 14.2, log_fn=lambda m: None)
+        by_id = {r["id"]: r for r in spec["replay"]}
+        self.assertNotIn("r51", by_id)
+        self.assertEqual(by_id["r28"]["kind"], "same")
+        self.assertEqual(by_id["r44"]["kind"], "oncoming")
+        spec, _ = scene_spec.normalize(spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = scene_builder.build(spec, tmp, "v2_recovery")
+        self.assertNotIn("r37", plan["idmap"])
+        self.assertIn("r28", plan["idmap"])
+        self.assertIn("r44", plan["idmap"])
+
+    def test_kinematic_collision_handover_ignores_adjacent_lane_and_releases_on_impact(self):
+        import types
+        from agents import motion_runner
+
+        def _fake_actor(x, y, yaw, vx=0.0, vy=0.0):
+            state = {"sim_phys": False, "vel": None, "ang": None, "ctrl": None}
+            act = types.SimpleNamespace(
+                is_alive=True,
+                get_location=lambda: types.SimpleNamespace(x=x, y=y, z=0.2),
+                get_transform=lambda: types.SimpleNamespace(rotation=types.SimpleNamespace(yaw=yaw)),
+                get_velocity=lambda: types.SimpleNamespace(x=vx, y=vy, z=0.0),
+                set_simulate_physics=lambda flag: state.__setitem__("sim_phys", flag),
+                set_target_velocity=lambda v: state.__setitem__("vel", (v.x, v.y, v.z)),
+                set_target_angular_velocity=lambda w: state.__setitem__("ang", (w.x, w.y, w.z)),
+                apply_control=lambda c: state.__setitem__("ctrl", c),
+                _state=state,
+            )
+            return act
+
+        fake_carla = types.SimpleNamespace(
+            Vector3D=lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z),
+            VehicleControl=lambda **kw: types.SimpleNamespace(**kw),
+        )
+        # Adjacent-lane passing vehicle (3.5 m across, parallel heading 0 deg) must NOT trigger handover
+        kin_car = _fake_actor(50.0, 0.0, yaw=0.0)
+        adj_car = _fake_actor(49.0, 3.5, yaw=0.0, vx=18.0, vy=0.0)
+        self.assertFalse(motion_runner.imminent_kinematic_contact(adj_car, kin_car, kin_speed_ms=10.0))
+
+        # Perpendicular T-bone vehicle closing on the side of the kinematic car MUST trigger pre-contact handover
+        tbone_car = _fake_actor(50.0, -4.0, yaw=90.0, vx=0.0, vy=12.0)
+        self.assertTrue(motion_runner.imminent_kinematic_contact(tbone_car, kin_car, kin_speed_ms=0.0))
+
+        # release_kinematic_to_physics turns on physics, releases handbrake, and transfers impact momentum + yaw spin
+        ok = motion_runner.release_kinematic_to_physics(
+            kin_car, (50.0, 0.0, 0.0, 2.0), hitter_actor=tbone_car, carla_mod=fake_carla,
+        )
+        self.assertTrue(ok)
+        self.assertTrue(kin_car._state["sim_phys"])
+        self.assertFalse(kin_car._state["ctrl"].hand_brake)
+        self.assertGreater(kin_car._state["vel"][1], 5.0)
+
+    def test_crossroad_oriented_footprint_preserves_lead_suv_and_rejects_late_ghost_spawn(self):
+        # Video 3 regression: lead SUV directly ahead of ego (r2) must NOT be dropped by adjacent left-lane occluders,
+        # and an off-arm track that only enters via blind post-track extrapolation after the crash must be rejected.
+        spec, _ = scene_spec.normalize({
+            "road": {"type": "crossroad", "lanes_per_direction": 2, "one_way": False},
+            "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
+            "actors": [
+                {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 32.0,
+                 "speed_kmh": 38.0, "behavior": "crossing", "color": "silver"},
+                {"id": "b1", "type": "car", "relation": "ahead", "lane": "left", "distance_m": 15.0,
+                 "speed_kmh": 0.0, "behavior": "stopped", "occluder": True},
+                {"id": "b2", "type": "car", "relation": "ahead", "lane": "left", "distance_m": 22.0,
+                 "speed_kmh": 0.0, "behavior": "stopped", "occluder": True},
+            ],
+            "replay": [
+                {"id": "r2", "type": "suv", "color": "blue", "kind": "same",
+                 "path": [[0.0, 19.0, 0.0], [1.5, 36.0, 0.0], [3.5, 59.0, 0.0]],
+                 "speed": [[0.0, 41.0], [3.5, 41.0]]},
+                {"id": "r13", "type": "van", "color": "white", "kind": "oncoming",
+                 "path": [[0.3, 57.5, -28.0], [2.4, 57.5, -31.0]],
+                 "speed": [[0.3, 6.0], [2.4, 6.0]]},
+            ],
+            "event": {"type": "collision", "actor_id": "c1", "time_s": 3.3},
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = scene_builder.build(spec, tmp, "v3_oriented_fp")
+        self.assertIn("r2", plan["idmap"])
+        self.assertNotIn("r13", plan["idmap"])
+
+    def test_crossroad_replay_snaps_to_lanes_and_clips_post_crash_shake(self):
+        # Regression: noisy crossroad tracks (diagonal N/S drift, post-crash U-turn on oncoming truck,
+        # and waiting cross-street cars with perpendicular jitter) must stay strictly lane-aligned, never weaving.
+        spec, _ = scene_spec.normalize({
+            "road": {"type": "crossroad", "lanes_per_direction": 3, "one_way": False},
+            "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
+            "actors": [
+                {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 32.0,
+                 "speed_kmh": 38.0, "behavior": "crossing", "color": "silver"},
+            ],
+            "replay": [
+                # Oncoming truck on North arm that has a wild post-crash U-turn at t=3.6 s
+                {"id": "r19", "type": "truck", "color": "white", "kind": "turning",
+                 "path": [[0.7, 85.2, 8.6], [1.7, 68.0, 6.0], [2.7, 56.0, 7.0], [3.6, 65.0, 12.0]],
+                 "speed": [[0.7, 45.0], [3.6, 30.0]]},
+                # Waiting cross-street car on East arm with perpendicular depth jitter
+                {"id": "r10", "type": "suv", "color": "white", "kind": "same",
+                 "path": [[0.0, 45.1, -19.3], [1.5, 47.0, -19.5], [3.0, 48.0, -18.0]],
+                 "speed": [[0.0, 8.0], [3.0, 8.0]]},
+                # Northbound car with slight diagonal drift
+                {"id": "r1", "type": "suv", "color": "silver", "kind": "same",
+                 "path": [[0.0, 10.0, 6.0], [0.7, 14.2, 6.8]],
+                 "speed": [[0.0, 22.0], [0.7, 22.0]]},
+            ],
+            "event": {"type": "collision", "actor_id": "c1", "time_s": 3.6},
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = scene_builder.build(spec, tmp, "v3_lane_snap")
+        # r19 snaps cleanly to a straight southbound lane (-90 deg, constant x, strictly decreasing y)
+        vid19 = plan["idmap"]["r19"]
+        kt19 = plan["agents"][vid19]["kinematic_track"]
+        self.assertTrue(all(abs(row[3] - (-90.0)) < 1e-3 for row in kt19))
+        self.assertEqual(len({round(row[1], 2) for row in kt19}), 1)
+        self.assertLess(kt19[-1][2], kt19[0][2])
+        # r10 becomes a clean static car waiting on the East arm westbound lane (180 deg)
+        vid10 = plan["idmap"]["r10"]
+        self.assertEqual(plan["agents"][vid10]["mode"], "static")
+        # r1 snaps strictly to a straight northbound lane (+90 deg, constant x)
+        vid1 = plan["idmap"]["r1"]
+        kt1 = plan["agents"][vid1]["kinematic_track"]
+        self.assertTrue(all(abs(row[3] - 90.0) < 1e-3 for row in kt1))
+        self.assertEqual(len({round(row[1], 2) for row in kt1}), 1)
+        # Same-lane crossroad headway: fast oncoming car behind slower car in same lane must never ghost through it
+        spec_hw, _ = scene_spec.normalize({
+            "road": {"type": "crossroad", "lanes_per_direction": 3, "one_way": False},
+            "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
+            "actors": [
+                {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 32.0,
+                 "speed_kmh": 38.0, "behavior": "crossing"},
+                {"id": "b1", "type": "car", "relation": "ahead", "lane": "left", "distance_m": 18.0,
+                 "speed_kmh": 0.0, "behavior": "stopped", "occluder": True, "track_id": 3},
+            ],
+            "replay": [
+                {"id": "r_lead", "type": "suv", "kind": "oncoming",
+                 "path": [[0.0, 68.0, 10.5], [2.0, 58.0, 10.5]], "speed": [[0.0, 18.0], [2.0, 18.0]]},
+                {"id": "r_fast", "type": "truck", "kind": "oncoming",
+                 "path": [[0.0, 90.0, 10.5], [2.0, 64.0, 10.5]], "speed": [[0.0, 45.0], [2.0, 45.0]]},
+            ],
+            "event": {"type": "collision", "actor_id": "c1", "time_s": 3.6},
+        })
+        # normalize() preserves occluder & track_id metadata
+        self.assertTrue(spec_hw["actors"][1].get("occluder"))
+        self.assertEqual(spec_hw["actors"][1].get("track_id"), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_hw = scene_builder.build(spec_hw, tmp, "v3_hw")
+        kt_lead = {row[0]: row[2] for row in plan_hw["agents"][plan_hw["idmap"]["r_lead"]]["kinematic_track"]}
+        kt_fast = {row[0]: row[2] for row in plan_hw["agents"][plan_hw["idmap"]["r_fast"]]["kinematic_track"]}
+        for t_k, y_f in kt_fast.items():
+            if t_k in kt_lead:
+                self.assertGreaterEqual(y_f - kt_lead[t_k], 6.5)
+
+    def test_post_crash_emergency_braking_cuts_throttle_and_damps_velocity(self):
+        import types
+        from unittest import mock
+        from agents import motion_runner
+        vel = [15.0, 0.0, 0.0]
+        set_vels = []
+        fake_carla = types.SimpleNamespace(
+            Vector3D=lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z),
+            VehicleControl=lambda **kw: types.SimpleNamespace(**kw),
+        )
+        fake_v = types.SimpleNamespace(
+            get_location=lambda: types.SimpleNamespace(x=100.0, y=0.0, z=0.2),
+            get_transform=lambda: types.SimpleNamespace(rotation=types.SimpleNamespace(yaw=0.0)),
+            get_velocity=lambda: types.SimpleNamespace(x=vel[0], y=vel[1], z=vel[2], length=lambda: (vel[0]**2 + vel[1]**2) ** 0.5),
+            set_target_velocity=lambda v: set_vels.append((v.x, v.y, v.z)),
+        )
+        rp = [motion_runner._RoutePoint(types.SimpleNamespace(x=100.0 + 2.0 * k, y=0.0, z=0.0)) for k in range(20)]
+        fol = motion_runner.RouteFollower(fake_v, rp, 60.0)
+        fol.crash_time = 8.0
+        with mock.patch.dict(sys.modules, {"carla": fake_carla}):
+            c_imm = fol.control([], 0.05, now_abs=8.05, t_sim=8.05)
+            self.assertEqual(c_imm.throttle, 0.0)
+            self.assertGreaterEqual(c_imm.brake, 0.7)
+            c_abs = fol.control([], 0.05, now_abs=8.35, t_sim=8.35)
+            self.assertEqual(c_abs.throttle, 0.0)
+            self.assertEqual(c_abs.brake, 1.0)
+            self.assertTrue(len(set_vels) >= 1 and set_vels[-1][0] < 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

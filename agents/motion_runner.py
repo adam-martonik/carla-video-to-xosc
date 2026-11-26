@@ -652,6 +652,106 @@ def _cleanup(client, ids_fn, world=None):
         time.sleep(1)
 
 
+def release_kinematic_to_physics(kin_actor, pose_xyhs, hitter_actor=None, impulse_vec=None, carla_mod=None):
+    """Hand a previously kinematic background vehicle over to live CARLA physics upon collision or
+    imminent impact, preserving its forward momentum and applying a realistic collision velocity & yaw kick."""
+    if kin_actor is None or not getattr(kin_actor, "is_alive", False):
+        return False
+    if carla_mod is None:
+        import carla as carla_mod
+    try:
+        kin_actor.set_simulate_physics(True)
+    except Exception:
+        return False
+    _, _, kh_deg, kspd = pose_xyhs
+    yaw_rad = math.radians(-float(kh_deg))
+    vx_k = float(kspd) * math.cos(yaw_rad)
+    vy_k = float(kspd) * math.sin(yaw_rad)
+    vx_out, vy_out, wz_deg = vx_k, vy_k, 0.0
+    if hitter_actor is not None and getattr(hitter_actor, "is_alive", False):
+        try:
+            hv = hitter_actor.get_velocity()
+            hl = hitter_actor.get_location()
+            kl = kin_actor.get_location()
+            hvx, hvy = float(hv.x), float(hv.y)
+            h_spd = math.hypot(hvx, hvy)
+            # If the hitter already decelerated on the exact contact frame, derive kick direction from hitter -> kin
+            dx, dy = float(kl.x - hl.x), float(kl.y - hl.y)
+            dist = max(math.hypot(dx, dy), 0.5)
+            if h_spd < 2.5 and impulse_vec is not None:
+                imp_mag = math.hypot(float(impulse_vec[0]), float(impulse_vec[1]))
+                if imp_mag > 100.0:
+                    h_spd = min(14.0, max(4.5, imp_mag / 1800.0))
+                    hvx, hvy = dx / dist * h_spd, dy / dist * h_spd
+            if h_spd >= 1.5:
+                vx_out = 0.50 * vx_k + 0.55 * hvx
+                vy_out = 0.50 * vy_k + 0.55 * hvy
+                # Yaw spin from offset hit lever arm (cross product of hit offset and impact velocity)
+                rel_x, rel_y = -dx / dist, -dy / dist
+                cross_z = rel_x * hvy - rel_y * hvx
+                wz_deg = max(-110.0, min(110.0, cross_z * 14.0))
+        except Exception:
+            pass
+    spd_out = math.hypot(vx_out, vy_out)
+    if spd_out > 22.0:
+        sc = 22.0 / spd_out
+        vx_out *= sc
+        vy_out *= sc
+    try:
+        kin_actor.set_target_velocity(carla_mod.Vector3D(vx_out, vy_out, 0.0))
+        if abs(wz_deg) > 1.0:
+            kin_actor.set_target_angular_velocity(carla_mod.Vector3D(0.0, 0.0, wz_deg))
+        kin_actor.apply_control(carla_mod.VehicleControl(throttle=0.0, steer=0.0, brake=0.15, hand_brake=False))
+    except Exception:
+        pass
+    return True
+
+
+def imminent_kinematic_contact(dyn_actor, kin_actor, kin_speed_ms, dyn_crashed=False):
+    """True when a live dynamic vehicle is on an immediate collision course with a kinematic or static vehicle.
+    Uses oriented bounding-box projection (both vehicles' yaws) with short lookahead so parallel adjacent-lane
+    traffic (3.5 m apart > ~2.35 m threshold) NEVER triggers, while T-bone, angled, and spinning impacts release
+    the struck vehicle to live physics BEFORE bumper contact."""
+    if dyn_actor is None or kin_actor is None:
+        return False
+    if not getattr(dyn_actor, "is_alive", False) or not getattr(kin_actor, "is_alive", False):
+        return False
+    try:
+        dl = dyn_actor.get_location()
+        kl = kin_actor.get_location()
+        if abs(float(dl.z) - float(kl.z)) > 2.5:
+            return False
+        dx0, dy0 = float(dl.x - kl.x), float(dl.y - kl.y)
+        if math.hypot(dx0, dy0) > 8.5:
+            return False
+        kyaw = math.radians(float(kin_actor.get_transform().rotation.yaw))
+        dyaw = math.radians(float(dyn_actor.get_transform().rotation.yaw))
+        ck, sk = math.cos(kyaw), math.sin(kyaw)
+        # Project dyn vehicle half-extents (2.4 m x 1.0 m) onto kin vehicle's (along, across) axes
+        rel_ang = dyaw - kyaw
+        cr, sr = abs(math.cos(rel_ang)), abs(math.sin(rel_ang))
+        lim_along = 2.4 + (2.4 * cr + 1.0 * sr) + 0.55
+        lim_across = 1.0 + (2.4 * sr + 1.0 * cr) + (0.45 if sr > 0.35 else 0.35)
+        dv = dyn_actor.get_velocity()
+        rvx = float(dv.x) - float(kin_speed_ms) * ck
+        rvy = float(dv.y) - float(kin_speed_ms) * sk
+        for dt_look in (0.0, 0.1, 0.2):
+            dx = dx0 + rvx * dt_look
+            dy = dy0 + rvy * dt_look
+            along = abs(dx * ck + dy * sk)
+            across = abs(-dx * sk + dy * ck)
+            if along <= lim_along and across <= lim_across:
+                if dyn_crashed or dt_look > 0.0:
+                    return True
+                dist = max(math.hypot(dx0, dy0), 0.25)
+                closing = -(dx0 * rvx + dy0 * rvy) / dist
+                if closing > 0.8:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def sample_kinematic_track(track, t):
     """Interpolate (x, y, heading_deg, speed_ms) along [[t, x, y, heading_deg, speed_ms], ...] at time t, or None outside."""
     if not track or t < track[0][0] - 1e-6 or t > track[-1][0] + 1e-6:
@@ -854,10 +954,23 @@ class RouteFollower:
     def control(self, others, dt, now_abs, t_sim=0.0):
         import carla
         loc, yaw = self.v.get_location(), math.radians(self.v.get_transform().rotation.yaw)
-        # after a crash the driver brakes hard (reaction 0.4 s)
-        if self.crash_time is not None and now_abs - self.crash_time > 0.4:
-            self.thr, self.brk = 0.0, 1.0
-            return carla.VehicleControl(throttle=0.0, steer=0.0, brake=1.0)
+        # After a crash cut throttle immediately and apply strong emergency braking so crashed vehicles
+        # stop realistically near the impact site instead of rolling 30-40 m into downstream traffic.
+        # Keep straightening the wheel along the lane during the first 0.35 s so a lane-changing car
+        # straightens out instead of skidding diagonally across lanes with a locked heading.
+        if self.crash_time is not None:
+            dt_crash = now_abs - self.crash_time
+            if dt_crash > 0.35:
+                self.thr, self.brk = 0.0, 1.0
+                spd_c = self.v.get_velocity().length()
+                if spd_c > 0.4 and hasattr(self.v, "set_target_velocity"):
+                    try:
+                        vel_c = self.v.get_velocity()
+                        scale_v = max(0.0, (spd_c - 4.2 * dt) / spd_c)
+                        self.v.set_target_velocity(carla.Vector3D(vel_c.x * scale_v, vel_c.y * scale_v, vel_c.z))
+                    except Exception:
+                        pass
+                return carla.VehicleControl(throttle=0.0, steer=0.0, brake=1.0, hand_brake=(spd_c < 6.0))
         while self.i < len(self.route) - 1 and _dist2d(self.route[self.i + 1].transform.location, loc) < _dist2d(self.route[self.i].transform.location, loc):
             self.i += 1
         spd = self.v.get_velocity().length()
@@ -868,6 +981,17 @@ class RouteFollower:
         steer_t = math.atan2(2 * self.wheelbase * math.sin(alpha), max(look, 1.0)) / max(self.max_steer, 0.1)
         steer_t = max(-1.0, min(1.0, steer_t))
         self.str += max(-2.0 * dt, min(2.0 * dt, steer_t - self.str))     # steering rate limit (2 / s)
+        if self.crash_time is not None and now_abs >= self.crash_time:
+            self.thr = 0.0
+            self.brk = 1.0 if (now_abs - self.crash_time) > 0.12 else max(self.brk, 0.7)
+            if (now_abs - self.crash_time) > 0.25 and spd > 0.4 and hasattr(self.v, "set_target_velocity"):
+                try:
+                    vel_c = self.v.get_velocity()
+                    scale_v = max(0.0, (spd - 4.2 * dt) / spd)
+                    self.v.set_target_velocity(carla.Vector3D(vel_c.x * scale_v, vel_c.y * scale_v, vel_c.z))
+                except Exception:
+                    pass
+            return carla.VehicleControl(throttle=0.0, steer=self.str, brake=self.brk, hand_brake=False)
 
         # target speed: planned speed (or the measured speed profile at this time), limited by curvature, stop at the route end
         if self.profile:
@@ -1203,7 +1327,9 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
 
         pending_spawns = {}
         kin_z, kin_spd = {}, {}
-        is_kinematic = lambda aid_: bool((plan["agents"].get(aid_) or {}).get("kinematic_track"))
+        kin_released = {}     # aid -> t_sim when kinematic vehicle was released to live physics on collision
+        static_hit = {}       # aid -> t_sim when static parked/stopped vehicle was struck by another vehicle
+        is_kinematic = lambda aid_: bool((plan["agents"].get(aid_) or {}).get("kinematic_track")) and aid_ not in kin_released
         # ---- spawn
         for aid, a in agents.items():
             pspec = plan["agents"].get(aid, {})
@@ -1239,7 +1365,10 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
         for aid, actor in actors.items():
             _apply_vehicle_lights(actor, plan.get("environment"))
             if actor.type_id.startswith("vehicle") and not is_kinematic(aid):
-                actor.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+                is_static_v = (plan["agents"].get(aid) or {}).get("mode") == "static"
+                # Keep static parked/stopped cars stationary with gentle service brake (no locked handbrake)
+                # so they realistically jolt/move if struck by a colliding vehicle.
+                actor.apply_control(carla.VehicleControl(brake=0.25 if is_static_v else 1.0, hand_brake=not is_static_v))
                 s = world.spawn_actor(bp_lib.find("sensor.other.collision"), carla.Transform(), attach_to=actor)
                 s.listen(lambda ev, aid=aid: record_contact(ev, aid))
                 sensors.append(s)
@@ -1673,6 +1802,115 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
                 tel["ego_state"] = [round(float(x), 4) for x in st_vec]
             return tel
 
+        def _step_bg_and_handover(t_sim_cur, new_colls_slice):
+            """Keep background kinematic traffic moving smoothly AND run pre/post-contact physics handover
+            during both the main simulation loop and the post-crash hold finale."""
+            dyn_vids = [k for k in actors if not is_kinematic(k) and getattr(actors[k], "is_alive", False)
+                        and ((pa.get(k) or {}).get("mode") == "drive" or k in kin_released or k in static_hit)]
+            for c_ev in new_colls_slice:
+                hit_a = c_ev.get("actor")
+                hit_b = id_of.get(c_ev.get("other_id"))
+                for tgt_id, src_id in ((hit_b, hit_a), (hit_a, hit_b)):
+                    if not tgt_id or tgt_id not in actors:
+                        continue
+                    if is_kinematic(tgt_id):
+                        kt_h = pa[tgt_id]["kinematic_track"]
+                        pose_h = sample_kinematic_track(kt_h, t_sim_cur) or (0.0, 0.0, 0.0, kin_spd.get(tgt_id, 0.0))
+                        if release_kinematic_to_physics(actors[tgt_id], pose_h, hitter_actor=actors.get(src_id),
+                                                        impulse_vec=c_ev.get("impulse_vec"), carla_mod=carla):
+                            kin_released[tgt_id] = t_sim_cur
+                            print(f"[motion] physics handover: {tgt_id} released on contact with {src_id} at {t_sim_cur:.2f} s")
+                    elif (pa.get(tgt_id) or {}).get("mode") == "static" and tgt_id not in static_hit and c_ev.get("other", "").startswith("vehicle"):
+                        static_hit[tgt_id] = t_sim_cur
+                        try:
+                            actors[tgt_id].apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.0, hand_brake=False))
+                        except Exception:
+                            pass
+            for k_aid in [k for k in list(actors) if is_kinematic(k)]:
+                k_act = actors[k_aid]
+                if not k_act.is_alive:
+                    continue
+                for d_aid in dyn_vids:
+                    if d_aid == k_aid:
+                        continue
+                    d_fol = followers.get(d_aid)
+                    d_crashed = bool((d_fol is not None and d_fol.crash_time is not None) or d_aid in kin_released or d_aid in static_hit)
+                    if imminent_kinematic_contact(actors[d_aid], k_act, kin_spd.get(k_aid, 0.0), dyn_crashed=d_crashed):
+                        kt_h = pa[k_aid]["kinematic_track"]
+                        pose_h = sample_kinematic_track(kt_h, t_sim_cur) or (0.0, 0.0, 0.0, kin_spd.get(k_aid, 0.0))
+                        if release_kinematic_to_physics(k_act, pose_h, hitter_actor=None, carla_mod=carla):
+                            kin_released[k_aid] = t_sim_cur
+                            print(f"[motion] physics handover: {k_aid} released before impact with {d_aid} at {t_sim_cur:.2f} s")
+                        break
+            for s_aid in [k for k in list(actors) if (pa.get(k) or {}).get("mode") == "static" and k not in static_hit]:
+                s_act = actors[s_aid]
+                if not s_act.is_alive or not s_act.type_id.startswith("vehicle"):
+                    continue
+                for d_aid in dyn_vids:
+                    if d_aid == s_aid:
+                        continue
+                    d_fol = followers.get(d_aid)
+                    d_crashed = bool((d_fol is not None and d_fol.crash_time is not None) or d_aid in kin_released or d_aid in static_hit)
+                    if imminent_kinematic_contact(actors[d_aid], s_act, 0.0, dyn_crashed=d_crashed):
+                        static_hit[s_aid] = t_sim_cur
+                        try:
+                            s_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.0, hand_brake=False))
+                        except Exception:
+                            pass
+                        break
+            for r_aid, t_rel in list(kin_released.items()):
+                r_act = actors.get(r_aid)
+                if r_act is not None and r_act.is_alive:
+                    try:
+                        kin_spd[r_aid] = r_act.get_velocity().length()
+                        if t_sim_cur - t_rel >= 0.65:
+                            r_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.55, hand_brake=False))
+                    except Exception:
+                        pass
+            for s_aid, t_sh in list(static_hit.items()):
+                s_act = actors.get(s_aid)
+                if s_act is not None and s_act.is_alive and t_sim_cur - t_sh >= 0.8:
+                    try:
+                        s_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.55, hand_brake=False))
+                    except Exception:
+                        pass
+            for aid in [k for k in list(actors) if is_kinematic(k)]:
+                actor = actors[aid]
+                if not actor.is_alive:
+                    continue
+                kt = pa[aid]["kinematic_track"]
+                pose = sample_kinematic_track(kt, t_sim_cur)
+                if pose is None:
+                    if t_sim_cur > kt[-1][0] + 0.05:
+                        try:
+                            actor.destroy()
+                        except Exception:
+                            pass
+                        actors.pop(aid, None)
+                    continue
+                kx, ky, kh_deg, kspd = pose
+                z_hint = kin_z.get(aid, 0.0)
+                fk = road_pl.get("fork")
+                if fk and road_pl.get("centerline"):
+                    ks_f, kd_f = road_frame.to_sd(kx, ky)
+                    if ks_f >= float(fk.get("s_b", 1e9)):
+                        secs_f = road_pl.get("sections") or []
+                        sc_f = next((x for x in secs_f if ks_f < float(x["s1"])), secs_f[-1]) if secs_f else {"m": 0, "n": int(road_pl.get("lanes", 2))}
+                        on_br = (kd_f > -int(sc_f["m"]) * LANE_WIDTH) if fk.get("side") == "left" else (kd_f < -(int(sc_f["m"]) + int(sc_f["n"])) * LANE_WIDTH)
+                        if on_br:
+                            _, z_br = _fork_disp(fk, ks_f)
+                            z_hint = z_br
+                wp = world.get_map().get_waypoint(carla.Location(kx, -ky, z_hint), project_to_road=True)
+                z_road = (wp.transform.location.z + 0.05) if wp is not None else max(z_hint, kin_z.get(aid, 0.2))
+                pitch = wp.transform.rotation.pitch if wp is not None else 0.0
+                if wp is not None:
+                    w_rad = math.radians(wp.transform.rotation.yaw)
+                    c_rad = math.radians(-kh_deg)
+                    if math.cos(w_rad) * math.cos(c_rad) + math.sin(w_rad) * math.sin(c_rad) < 0.0:
+                        pitch = -pitch
+                kin_z[aid], kin_spd[aid] = z_road, kspd
+                actor.set_transform(carla.Transform(carla.Location(kx, -ky, z_road), carla.Rotation(pitch=pitch, yaw=-kh_deg, roll=0.0)))
+
         t_end, first_hit = float(plan.get("duration_s", 15)), None
         tick, printed = 0, 0
         recorder = TrajectoryRecorder()                 # raw poses of every actor, every tick -> <scene>_trajectories.json
@@ -1723,42 +1961,7 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
                             actor.set_target_velocity(carla.Vector3D(lvx, lvy, 0.0))
                             pending_launch_vel[aid] = (lvx, lvy, 0.0)
                 started[aid], start_time[aid] = True, round(now, 2)
-            for aid in [k for k in list(actors) if is_kinematic(k)]:
-                actor = actors[aid]
-                if not actor.is_alive:
-                    continue
-                kt = pa[aid]["kinematic_track"]
-                pose = sample_kinematic_track(kt, now)
-                if pose is None:
-                    if now > kt[-1][0] + 0.05:
-                        try:
-                            actor.destroy()
-                        except Exception:
-                            pass
-                        actors.pop(aid, None)
-                    continue
-                kx, ky, kh_deg, kspd = pose
-                z_hint = kin_z.get(aid, 0.0)
-                fk = road_pl.get("fork")
-                if fk and road_pl.get("centerline"):
-                    ks_f, kd_f = road_frame.to_sd(kx, ky)
-                    if ks_f >= float(fk.get("s_b", 1e9)):
-                        secs_f = road_pl.get("sections") or []
-                        sc_f = next((x for x in secs_f if ks_f < float(x["s1"])), secs_f[-1]) if secs_f else {"m": 0, "n": int(road_pl.get("lanes", 2))}
-                        on_br = (kd_f > -int(sc_f["m"]) * LANE_WIDTH) if fk.get("side") == "left" else (kd_f < -(int(sc_f["m"]) + int(sc_f["n"])) * LANE_WIDTH)
-                        if on_br:
-                            _, z_br = _fork_disp(fk, ks_f)
-                            z_hint = z_br
-                wp = world.get_map().get_waypoint(carla.Location(kx, -ky, z_hint), project_to_road=True)
-                z_road = (wp.transform.location.z + 0.05) if wp is not None else max(z_hint, kin_z.get(aid, 0.2))
-                pitch = wp.transform.rotation.pitch if wp is not None else 0.0
-                if wp is not None:
-                    w_rad = math.radians(wp.transform.rotation.yaw)
-                    c_rad = math.radians(-kh_deg)
-                    if math.cos(w_rad) * math.cos(c_rad) + math.sin(w_rad) * math.sin(c_rad) < 0.0:
-                        pitch = -pitch
-                kin_z[aid], kin_spd[aid] = z_road, kspd
-                actor.set_transform(carla.Transform(carla.Location(kx, -ky, z_road), carla.Rotation(pitch=pitch, yaw=-kh_deg, roll=0.0)))
+            _step_bg_and_handover(now, collisions[printed:])
             for aid, spec in pa.items():
                 if aid not in actors or spec["mode"] == "static" or aid in started:
                     continue
@@ -1937,9 +2140,12 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
             result["sensor_actor"] = smart_target_id
         # let the final scene stay visible while finishing any camera glide
         hold_ticks = 0 if ctrl_quit else int(hold_sec / DT)
+        hold_printed = len(collisions)
         for hold_i in range(hold_ticks):
             hold_now = (tick + hold_i) * DT
             hold_now_abs = world.get_snapshot().timestamp.elapsed_seconds
+            _step_bg_and_handover(hold_now, collisions[hold_printed:])
+            hold_printed = len(collisions)
             for aid, fol in followers.items():
                 if aid in started and fol.v.is_alive:
                     fol.v.apply_control(fol.control([a for k, a in actors.items() if k != aid and a.is_alive], DT, hold_now_abs, hold_now))

@@ -413,6 +413,8 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
         self._walker_speed = {}
         self._kin_z = {}
         self._kin_spd = {}
+        self._kin_released = {}
+        self._static_hit = {}
         self._collisions = []
         self._id_of = {}
         self._t0_abs = 0.0
@@ -486,6 +488,8 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
         self._walker_speed = {}
         self._kin_z = {}
         self._kin_spd = {}
+        self._kin_released = {}
+        self._static_hit = {}
         self._collisions = []
         self._id_of = {}
 
@@ -712,13 +716,15 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
                 "other": ev.other_actor.type_id,
                 "other_id": ev.other_actor.id,
                 "impulse": round(ev.normal_impulse.length(), 1),
+                "impulse_vec": [round(ev.normal_impulse.x, 1), round(ev.normal_impulse.y, 1), round(ev.normal_impulse.z, 1)],
             })
 
         self._record_contact_fn = _record_contact
         for aid, actor in self._actors.items():
             motion_runner._apply_vehicle_lights(actor, plan.get("environment"))
             if actor.type_id.startswith("vehicle") and not (is_kin(aid) and aid != self._control_id):
-                actor.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
+                is_static_v = (pa.get(aid) or {}).get("mode") == "static"
+                actor.apply_control(carla.VehicleControl(brake=0.25 if is_static_v else 1.0, hand_brake=not is_static_v))
                 s = world.spawn_actor(bp_lib.find("sensor.other.collision"), carla.Transform(), attach_to=actor)
                 s.listen(lambda ev, aid=aid: _record_contact(ev, aid))
                 self._sensors.append(s)
@@ -912,7 +918,7 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
         pa = self._plan.get("agents") or {}
         now = self._tick * self.dt
         ego_id = self._plan.get("ego", "v1")
-        is_kin = lambda aid_: bool((pa.get(aid_) or {}).get("kinematic_track")) and aid_ != self._control_id
+        is_kin = lambda aid_: bool((pa.get(aid_) or {}).get("kinematic_track")) and aid_ != self._control_id and aid_ not in self._kin_released
         n_coll_before = len(self._collisions)
 
         # 1. Pending delayed spawns
@@ -952,7 +958,55 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
                         actor.set_target_velocity(carla.Vector3D(vx, vy, 0.0))
             self._started[aid] = True
 
-        # 2. Step kinematic replayed vehicles
+        # 2. Pre-contact & post-contact physics handover for background kinematic / static vehicles
+        dyn_vids = [k for k in self._actors if not is_kin(k) and getattr(self._actors[k], "is_alive", False)
+                    and ((pa.get(k) or {}).get("mode") == "drive" or k in self._kin_released or k in self._static_hit)]
+        for k_aid in [k for k in list(self._actors) if is_kin(k)]:
+            k_act = self._actors[k_aid]
+            if not k_act.is_alive:
+                continue
+            for d_aid in dyn_vids:
+                if d_aid == k_aid:
+                    continue
+                d_fol = self._followers.get(d_aid)
+                d_crashed = bool((d_fol is not None and d_fol.crash_time is not None) or d_aid in self._kin_released or d_aid in self._static_hit)
+                if motion_runner.imminent_kinematic_contact(self._actors[d_aid], k_act, self._kin_spd.get(k_aid, 0.0), dyn_crashed=d_crashed):
+                    pose_h = motion_runner.sample_kinematic_track(pa[k_aid]["kinematic_track"], now) or (0.0, 0.0, 0.0, self._kin_spd.get(k_aid, 0.0))
+                    if motion_runner.release_kinematic_to_physics(k_act, pose_h, carla_mod=carla):
+                        self._kin_released[k_aid] = now
+                    break
+        for s_aid in [k for k in list(self._actors) if (pa.get(k) or {}).get("mode") == "static" and k not in self._static_hit]:
+            s_act = self._actors[s_aid]
+            if not s_act.is_alive or not s_act.type_id.startswith("vehicle"):
+                continue
+            for d_aid in dyn_vids:
+                if d_aid == s_aid:
+                    continue
+                d_fol = self._followers.get(d_aid)
+                d_crashed = bool((d_fol is not None and d_fol.crash_time is not None) or d_aid in self._kin_released or d_aid in self._static_hit)
+                if motion_runner.imminent_kinematic_contact(self._actors[d_aid], s_act, 0.0, dyn_crashed=d_crashed):
+                    self._static_hit[s_aid] = now
+                    try:
+                        s_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.0, hand_brake=False))
+                    except Exception:
+                        pass
+                    break
+        for r_aid, t_rel in list(self._kin_released.items()):
+            r_act = self._actors.get(r_aid)
+            if r_act is not None and r_act.is_alive:
+                try:
+                    self._kin_spd[r_aid] = r_act.get_velocity().length()
+                    if now - t_rel >= 0.65:
+                        r_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.55, hand_brake=False))
+                except Exception:
+                    pass
+        for s_aid, t_sh in list(self._static_hit.items()):
+            s_act = self._actors.get(s_aid)
+            if s_act is not None and s_act.is_alive and now - t_sh >= 0.8:
+                try:
+                    s_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.55, hand_brake=False))
+                except Exception:
+                    pass
         for aid in [k for k in list(self._actors) if is_kin(k)]:
             actor = self._actors[aid]
             if not actor.is_alive:
@@ -1059,6 +1113,20 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
         step_impulse = 0.0
         for c in new_colls:
             other_aid = self._id_of.get(c["other_id"])
+            for tgt_id, src_id in ((other_aid, c["actor"]), (c["actor"], other_aid)):
+                if not tgt_id or tgt_id not in self._actors:
+                    continue
+                if is_kin(tgt_id):
+                    pose_h = motion_runner.sample_kinematic_track(pa[tgt_id]["kinematic_track"], t_sim) or (0.0, 0.0, 0.0, self._kin_spd.get(tgt_id, 0.0))
+                    if motion_runner.release_kinematic_to_physics(self._actors[tgt_id], pose_h, hitter_actor=self._actors.get(src_id),
+                                                                  impulse_vec=c.get("impulse_vec"), carla_mod=carla):
+                        self._kin_released[tgt_id] = t_sim
+                elif (pa.get(tgt_id) or {}).get("mode") == "static" and tgt_id not in self._static_hit and str(c.get("other", "")).startswith("vehicle"):
+                    self._static_hit[tgt_id] = t_sim
+                    try:
+                        self._actors[tgt_id].apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.0, hand_brake=False))
+                    except Exception:
+                        pass
             if c["actor"] == self._control_id or other_aid == self._control_id:
                 if str(c["other"]).startswith(("vehicle", "walker")):
                     step_coll_veh = True

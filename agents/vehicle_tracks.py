@@ -788,13 +788,15 @@ def classify(t, s, d, v_ego):
     step_v = step_dist / step_dt
     v_p85 = float(np.percentile(step_v, 85)) if len(step_v) >= 4 else float(np.max(step_v))
 
-    # Turning check (multi-point curved trajectory with >= 35 deg heading change and significant travel)
+    # Turning check (multi-point curved trajectory with >= 35 deg heading change and significant travel;
+    # exclude straight-driving cars whose far-field tail drifts laterally while travelling >25 m along the road)
     if len(ts) >= 6 and s_span >= 4.0 and d_span >= 3.5 and v_p85 >= 2.0:
         m = max(2, len(ts) // 3)
         h_start = math.atan2(float(ds[m - 1] - ds[0]), float(ss[m - 1] - ss[0]))
         h_end = math.atan2(float(ds[-1] - ds[-m]), float(ss[-1] - ss[-m]))
         dh = abs(((h_end - h_start + math.pi) % (2.0 * math.pi)) - math.pi)
-        if dh >= math.radians(35.0):
+        first_half_d_span = float(np.max(ds[:max(3, len(ds) // 2)]) - np.min(ds[:max(3, len(ds) // 2)]))
+        if dh >= math.radians(35.0) and not (s_span >= 25.0 and abs(vs) >= 3.5 and first_half_d_span < 2.2):
             return "turning"
 
     # Crossing check
