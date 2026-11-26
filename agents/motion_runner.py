@@ -17,27 +17,9 @@ import time
 
 from agents.intercept import CutInConfig, CutInController
 from agents.road_frame import RoadFrame
+from agents.vehicle_types import DASHCAM_MOUNTS, VEHICLE_BLUEPRINTS, resolve_carla_blueprint
 from agents.xosc_export import TRAJ_SUFFIX, TrajectoryRecorder
 
-VEHICLE_BLUEPRINTS = {
-    "bike": "vehicle.diamondback.century",
-    "motorcycle": "vehicle.harley-davidson.low_rider",
-    "car": "vehicle.dodge.charger",
-    "jeep": "vehicle.nissan.patrol",
-    "suv": "vehicle.nissan.patrol",
-    "van": "vehicle.sprinter.mercedes",
-    "truck": "vehicle.carlacola.actors",
-}
-# (forward_x_m, lateral_y_m, height_z_m, pitch_deg) windshield dashcam mounts per vehicle class
-DASHCAM_MOUNTS = {
-    "car": (1.20, 0.0, 1.35, -3.0),
-    "suv": (1.35, 0.0, 1.65, -3.5),
-    "jeep": (1.35, 0.0, 1.65, -3.5),
-    "van": (1.75, 0.0, 2.00, -4.0),
-    "truck": (2.65, 0.0, 2.55, -5.0),
-    "motorcycle": (0.45, 0.0, 1.25, -2.0),
-    "bike": (0.35, 0.0, 1.25, -2.0),
-}
 DT = 0.05
 MAX_CONTACTS = 200      # contacts kept in the result (all of them are counted in contacts_total)
 LANE_WIDTH = 3.5
@@ -445,31 +427,135 @@ def _apply_vehicle_lights(actor, env):
         pass
 
 
-def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=4.0):
-    """Barrier props along the road edges that the plan marks as 'barrier', plus a gore divider on diverging forks once the
-    two roads separate safely. Uses CARLA waypoint / branch elevation so barriers sit cleanly on climbing ramps."""
+# Realistic Unreal static mesh candidates per detected roadside barrier style (CARLA 1.0).
+# Never falls back to wooden construction sawhorses (SM_StreetBarrier).
+BARRIER_MESH_CANDIDATES = {
+    "jersey": (
+        "/Game/Carla/Static/Wall/SM_BarrierCurb01.SM_BarrierCurb01",
+        "/Game/Carla/Static/Wall/SM_WallBarrier.SM_WallBarrier",
+        "/Game/Carla/Static/Dynamic/Construction/SM_ConcreteFence01.SM_ConcreteFence01",
+        "/Game/Carla/Static/Static/Town_C/Props/SM_RoadBarrier02.SM_RoadBarrier02",
+    ),
+    "guardrail": (
+        "/Game/Carla/Static/GuardRail/SM_Guardrail.SM_Guardrail",
+        "/Game/Carla/Static/GuardRail/SM_Guardrail02.SM_Guardrail02",
+        "/Game/Carla/Static/GuardRail/SM_GuardRail_high.SM_GuardRail_high",
+        "/Game/Carla/Static/Wall/SM_BarrierCurb01.SM_BarrierCurb01",
+    ),
+    "none": (),
+}
+
+
+def resolve_barrier_style(road_plan, side="right"):
+    """Resolve the roadside barrier style ('jersey', 'guardrail', or 'none') for `side` ('right'|'left'|'gore'),
+    honouring optional `AS_BARRIER_STYLE` env override."""
+    env_style = str(os.getenv("AS_BARRIER_STYLE", "") or "").strip().lower()
+    if env_style in BARRIER_MESH_CANDIDATES:
+        return env_style
+    rp = road_plan or {}
+    if side == "gore":
+        for k in ("barrier_right", "barrier_left", "barrier_style"):
+            v = str(rp.get(k, "") or "").strip().lower()
+            if v in ("jersey", "guardrail"):
+                return v
+            if v == "none" and k == "barrier_style":
+                return "none"
+        return "jersey" if (rp.get("edge_right") == "barrier" or rp.get("edge_left") == "barrier") else "none"
+    edge_key = "edge_right" if side == "right" else "edge_left"
+    bar_key = "barrier_right" if side == "right" else "barrier_left"
+    if rp.get(edge_key) != "barrier":
+        return "none"
+    val = str(rp.get(bar_key, rp.get("barrier_style", "")) or "").strip().lower()
+    if val in BARRIER_MESH_CANDIDATES:
+        return val
+    return "jersey"
+
+
+def _prepare_barrier_blueprint(bp_lib, style, world=None):
+    """Build a static-prop blueprint configured with a realistic highway jersey-barrier or metal-guardrail mesh
+    and probe its bounding box so segments align seamlessly along the road. Returns `(bp, seg_len, yaw_off, z_off)`
+    or `None` when `style == 'none'` or no realistic mesh is available (never falls back to wooden sawhorses)."""
+    import carla
+    candidates = BARRIER_MESH_CANDIDATES.get(style) or ()
+    if not candidates:
+        return None
+    base_bps = list(bp_lib.filter("static.prop.streetbarrier"))
+    if not base_bps:
+        base_bps = [b for b in bp_lib.filter("static.prop.*") if b.has_attribute("mesh_path")]
+    if not base_bps or not base_bps[0].has_attribute("mesh_path"):
+        return None
+    for mesh_path in candidates:
+        bp = base_bps[0]
+        try:
+            bp.set_attribute("mesh_path", mesh_path)
+            if bp.has_attribute("role_name"):
+                bp.set_attribute("role_name", "road_barrier")
+        except Exception:
+            continue
+        if world is None:
+            return bp, 4.0, 0.0, 0.0
+        probe = world.try_spawn_actor(bp, carla.Transform(carla.Location(0.0, 0.0, 200.0), carla.Rotation()))
+        if probe is None:
+            continue
+        try:
+            bb = probe.bounding_box
+            ex, ey, ez = float(bb.extent.x), float(bb.extent.y), float(bb.extent.z)
+            bz = float(bb.location.z)
+        except Exception:
+            ex, ey, ez, bz = 2.0, 0.3, 0.5, 0.5
+        finally:
+            try:
+                probe.destroy()
+            except Exception:
+                pass
+        if max(ex, ey) < 0.25 or ez < 0.15:
+            continue
+        if ey > ex * 1.25:
+            yaw_off = 90.0
+            seg_len = max(1.6, min(8.0, 2.0 * ey * 0.96))
+        else:
+            yaw_off = 0.0
+            seg_len = max(1.6, min(8.0, 2.0 * ex * 0.96))
+        # Align mesh bottom cleanly with ground surface
+        bottom_rel = bz - ez
+        z_off = max(0.0, -bottom_rel) if bottom_rel < -0.05 else 0.0
+        return bp, round(seg_len, 2), yaw_off, round(z_off, 2)
+    return None
+
+
+def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None):
+    """Spawn realistic concrete Jersey barriers or metal guardrails along road edges marked 'barrier'
+    (plus gore dividers on diverging forks when barriers are enabled). Skips spawning when style is 'none'
+    or no realistic mesh is available — never spawns wooden construction sawhorses."""
     import carla
     offsets = barrier_offsets(road_plan)
     fork = (road_plan or {}).get("fork")
-    bps = bp_lib.filter("static.prop.streetbarrier")
-    if (not offsets and not fork) or not bps or not (road_plan or {}).get("centerline"):
+    if (not offsets and not fork) or not (road_plan or {}).get("centerline"):
         return 0, 0
     frame = RoadFrame(road_plan["centerline"])
     cmap = world.get_map() if hasattr(world, "get_map") else None
     placed = failed = 0
+    bp_cache = {}
 
-    def _place(s_, d, z_hint=0.2):
+    def _get_spec(style):
+        if style not in bp_cache:
+            bp_cache[style] = _prepare_barrier_blueprint(bp_lib, style, world=world)
+        return bp_cache[style]
+
+    def _place(s_, d, bp_spec, z_hint=0.0):
         nonlocal placed, failed
+        bp, _, yaw_off, z_off = bp_spec
         x, y = frame.to_xy(s_, d)
-        z_use = z_hint
+        z_use = z_hint + z_off
         if cmap is not None:
             try:
                 wp = cmap.get_waypoint(carla.Location(x, -y, z_hint), project_to_road=True)
-                if wp is not None and math.hypot(wp.transform.location.x - x, wp.transform.location.y - (-y)) < 6.0:
-                    z_use = wp.transform.location.z + 0.15
+                if wp is not None and math.hypot(wp.transform.location.x - x, wp.transform.location.y - (-y)) < 6.5:
+                    z_use = wp.transform.location.z + z_off
             except Exception:
                 pass
-        p = world.try_spawn_actor(bps[0], carla.Transform(carla.Location(x, -y, z_use), carla.Rotation(yaw=-frame.heading(s_))))
+        tf = carla.Transform(carla.Location(x, -y, z_use), carla.Rotation(yaw=-frame.heading(s_) + yaw_off))
+        p = world.try_spawn_actor(bp, tf)
         if p is None:
             failed += 1
         else:
@@ -478,24 +564,34 @@ def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=4.0):
 
     for i in range(len(offsets)):
         is_left_line = (i == 1) or (i == 0 and road_plan.get("edge_right") != "barrier" and road_plan.get("edge_left") == "barrier")
+        side_name = "left" if is_left_line else "right"
+        style = resolve_barrier_style(road_plan, side_name)
+        bp_spec = _get_spec(style)
+        if bp_spec is None:
+            continue
+        line_step = float(step) if step is not None else bp_spec[1]
         s_ = 0.0
         while s_ <= frame.length:
             here = barrier_offsets(road_plan, s_)
             d = here[i] if len(here) == len(offsets) else offsets[i]
-            z_hint = 0.2
+            z_hint = 0.0
             if fork and s_ >= float(fork["s_b"]):
                 if (is_left_line and fork.get("side") == "left") or ((not is_left_line) and fork.get("side") == "right"):
                     _, z_br = _fork_disp(fork, s_)
-                    z_hint = z_br + 0.2
-            _place(s_, d, z_hint)
-            s_ += step
+                    z_hint = z_br
+            _place(s_, d, bp_spec, z_hint)
+            s_ += line_step
     if fork:
-        s_ = float(fork["s_b"])
-        while s_ <= frame.length:
-            gb = gore_barrier_specs(road_plan, s_)
-            if gb is not None:
-                _place(s_, gb[0], gb[1])
-            s_ += step
+        gore_style = resolve_barrier_style(road_plan, "gore")
+        bp_gore = _get_spec(gore_style)
+        if bp_gore is not None:
+            gore_step = float(step) if step is not None else bp_gore[1]
+            s_ = float(fork["s_b"])
+            while s_ <= frame.length:
+                gb = gore_barrier_specs(road_plan, s_)
+                if gb is not None:
+                    _place(s_, gb[0], bp_gore, max(0.0, gb[1] - 0.2))
+                s_ += gore_step
     return placed, failed
 
 
@@ -544,7 +640,8 @@ def _cleanup(client, ids_fn, world=None):
         try:
             for a in world.get_actors():
                 tid = getattr(a, "type_id", "")
-                if tid.startswith(("vehicle.", "walker.", "sensor.", "static.prop.streetbarrier")) and a.id not in seen:
+                role = (getattr(a, "attributes", None) or {}).get("role_name", "")
+                if (tid.startswith(("vehicle.", "walker.", "sensor.", "static.prop.streetbarrier")) or role == "road_barrier") and a.id not in seen:
                     ids.append(a.id)
                     seen.add(a.id)
         except Exception:
@@ -1069,15 +1166,13 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
             x, y, z = a["location"]
             yaw = a["rotation"][1]
             if a["type"] == "pedestrian":
-                bp = bp_lib.filter("walker.pedestrian.*")[0]
+                bp = resolve_carla_blueprint(bp_lib, "pedestrian")
             else:
-                bp = None
-                if use_tesla_bp and aid == provisional_smart_id and a["type"] == "car":
-                    tbps = bp_lib.filter("vehicle.tesla.model3")
-                    if tbps:
-                        bp = tbps[0]
-                if bp is None:
-                    bp = bp_lib.find(VEHICLE_BLUEPRINTS[a["type"]])
+                bp = resolve_carla_blueprint(
+                    bp_lib,
+                    a["type"],
+                    prefer_tesla=bool(use_tesla_bp and aid == provisional_smart_id),
+                )
                 color = plan["agents"].get(aid, {}).get("color")
                 if color and bp.has_attribute("color"):
                     bp.set_attribute("color", color)
@@ -1643,8 +1738,19 @@ def run_motion(out_dir, scene_id, load_map=True, hold_sec=5.0, host="localhost",
                         actors.pop(aid, None)
                     continue
                 kx, ky, kh_deg, kspd = pose
-                wp = world.get_map().get_waypoint(carla.Location(kx, -ky, kin_z.get(aid, 0.0)), project_to_road=True)
-                z_road = (wp.transform.location.z + 0.05) if wp is not None else kin_z.get(aid, 0.2)
+                z_hint = kin_z.get(aid, 0.0)
+                fk = road_pl.get("fork")
+                if fk and road_pl.get("centerline"):
+                    ks_f, kd_f = road_frame.to_sd(kx, ky)
+                    if ks_f >= float(fk.get("s_b", 1e9)):
+                        secs_f = road_pl.get("sections") or []
+                        sc_f = next((x for x in secs_f if ks_f < float(x["s1"])), secs_f[-1]) if secs_f else {"m": 0, "n": int(road_pl.get("lanes", 2))}
+                        on_br = (kd_f > -int(sc_f["m"]) * LANE_WIDTH) if fk.get("side") == "left" else (kd_f < -(int(sc_f["m"]) + int(sc_f["n"])) * LANE_WIDTH)
+                        if on_br:
+                            _, z_br = _fork_disp(fk, ks_f)
+                            z_hint = z_br
+                wp = world.get_map().get_waypoint(carla.Location(kx, -ky, z_hint), project_to_road=True)
+                z_road = (wp.transform.location.z + 0.05) if wp is not None else max(z_hint, kin_z.get(aid, 0.2))
                 pitch = wp.transform.rotation.pitch if wp is not None else 0.0
                 if wp is not None:
                     w_rad = math.radians(wp.transform.rotation.yaw)

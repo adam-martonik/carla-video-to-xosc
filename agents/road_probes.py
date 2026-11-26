@@ -98,19 +98,21 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
                 "type": "choice",
                 "instructions": "Look at the RIGHT outer boundary beside the rightmost lane of the ego vehicle's direction.",
                 "criteria": {
-                    "A": "a concrete barrier, jersey wall, retaining wall or metal guardrail",
-                    "B": "a curb, sidewalk or paved shoulder with NO concrete wall or guardrail",
-                    "C": "open ground, grass, dirt or sand with NO wall or guardrail",
+                    "A": "a concrete jersey barrier or concrete retaining wall along the right edge",
+                    "B": "a metal highway guardrail along the right edge",
+                    "C": "a curb, sidewalk or paved shoulder with NO wall or guardrail",
+                    "D": "open ground, grass, dirt or sand with NO wall or guardrail",
                 },
             },
             "edge_left": {
                 "type": "choice",
                 "instructions": "Look at the LEFT boundary beside the leftmost lane of the ego vehicle's direction.",
                 "criteria": {
-                    "A": "a concrete barrier, jersey wall or metal guardrail",
-                    "B": "lanes with oncoming traffic driving toward the camera or a painted yellow median",
-                    "C": "a curb, sidewalk or paved shoulder with no barrier",
-                    "D": "open ground, grass, dirt or sand with no barrier",
+                    "A": "a concrete jersey barrier or concrete retaining wall",
+                    "B": "a metal highway guardrail",
+                    "C": "lanes with oncoming traffic driving toward the camera or a painted yellow median",
+                    "D": "a curb, sidewalk or paved shoulder with no barrier",
+                    "E": "open ground, grass, dirt or sand with no barrier",
                 },
             },
             "oncoming": {
@@ -153,8 +155,8 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
         }
 
         acc_lanes = {k: 0.0 for k in "ABCDEF"}
-        acc_er = {k: 0.0 for k in "ABC"}
-        acc_el = {k: 0.0 for k in "ABCD"}
+        acc_er = {k: 0.0 for k in "ABCD"}
+        acc_el = {k: 0.0 for k in "ABCDE"}
         acc_curv = {k: 0.0 for k in "ABC"}
         acc_bins = {k: {b: 0.0 for b in BIN_LETTERS} for k in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")}
         acc_cross = acc_onc = acc_yel = acc_hw = 0.0
@@ -203,10 +205,26 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
             return names.get(k, "shoulder") if p[k] >= MIN_CHOICE_PROB else "shoulder"
 
         yes_onc = acc_onc / used
+        p_bar_r = r_p["A"] + r_p["B"]
+        if p_bar_r >= max(r_p["C"], r_p["D"]) and p_bar_r >= MIN_CHOICE_PROB:
+            edge_r = "barrier"
+            bar_r = "jersey" if r_p["A"] >= r_p["B"] else "guardrail"
+        else:
+            edge_r = pick({"C": r_p["C"], "D": r_p["D"]}, {"C": "shoulder", "D": "open"})
+            bar_r = "none"
+        p_bar_l = l_p["A"] + l_p["B"]
+        if p_bar_l >= max(l_p["C"], l_p["D"], l_p["E"]) and p_bar_l >= MIN_CHOICE_PROB:
+            edge_l = "barrier"
+            bar_l = "jersey" if l_p["A"] >= l_p["B"] else "guardrail"
+        else:
+            edge_l = pick({"C": l_p["C"], "D": l_p["D"], "E": l_p["E"]}, {"C": "shoulder", "D": "shoulder", "E": "open"})
+            bar_l = "none"
         edges = {
-            "edge_right": pick(r_p, {"A": "barrier", "B": "shoulder", "C": "open"}),
-            "edge_left": pick(l_p, {"A": "barrier", "B": "shoulder", "C": "shoulder", "D": "open"}),
-            "one_way": yes_onc < 0.25 or (yes_onc < 0.45 and l_p["B"] < 0.30),
+            "edge_right": edge_r,
+            "edge_left": edge_l,
+            "barrier_right": bar_r,
+            "barrier_left": bar_l,
+            "one_way": yes_onc < 0.25 or (yes_onc < 0.45 and l_p["C"] < 0.30),
         }
         traffic = {"rel_speed_kmh": 0.0}
         for lane in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming"):

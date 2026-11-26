@@ -14,17 +14,7 @@ import math
 
 import numpy as np
 
-# Dynamic limits per class. max_accel / max_decel in m/s^2, max_jerk in m/s^3, max_speed in m/s.
-# max_lat_accel is the comfortable-to-limit cornering acceleration used for the curve speed cap.
-LIMITS = {
-    "car":        {"max_speed": 45.0, "max_accel": 4.5, "max_decel": 9.5, "max_jerk": 8.0, "max_lat_accel": 6.0},
-    "suv":        {"max_speed": 42.0, "max_accel": 4.0, "max_decel": 9.0, "max_jerk": 8.0, "max_lat_accel": 5.5},
-    "van":        {"max_speed": 38.0, "max_accel": 3.0, "max_decel": 8.0, "max_jerk": 7.0, "max_lat_accel": 4.5},
-    "truck":      {"max_speed": 30.0, "max_accel": 2.0, "max_decel": 7.0, "max_jerk": 6.0, "max_lat_accel": 3.5},
-    "motorcycle": {"max_speed": 50.0, "max_accel": 6.0, "max_decel": 9.0, "max_jerk": 12.0, "max_lat_accel": 6.5},
-    "bike":       {"max_speed": 15.0, "max_accel": 2.0, "max_decel": 4.5, "max_jerk": 6.0, "max_lat_accel": 3.0},
-    "pedestrian": {"max_speed": 3.5, "max_accel": 2.0, "max_decel": 4.0, "max_jerk": 10.0, "max_lat_accel": 4.0},
-}
+from agents.vehicle_types import KINEMATIC_LIMITS as LIMITS
 
 
 def limits_for(vtype):
@@ -163,8 +153,22 @@ def smooth_trajectory(times, x, y, vtype="car", dt=0.1, meas_std=0.15, process_s
         t = np.append(t, t_raw[-1])
     xs = hampel(np.interp(t, t_raw, x_raw))
     ys = hampel(np.interp(t, t_raw, y_raw))
-    xs, vx, _ = rts_smoother_1d(t, xs, meas_std, process_std)
-    ys, vy, _ = rts_smoother_1d(t, ys, meas_std, process_std)
+    if np.isscalar(meas_std):
+        ms = np.full(len(t), float(meas_std), dtype=float)
+    else:
+        ms = np.interp(t, t_raw, np.asarray(meas_std, dtype=float))
+    # Inflate measurement std inside interpolated temporal gaps (> 0.35 s without raw observations)
+    # so stitched tracklets curve smoothly across brief occlusions rather than kinking linearly.
+    if len(t_raw) >= 2:
+        idx_hi = np.searchsorted(t_raw, t, side="right")
+        for k_t in range(len(t)):
+            hi = int(idx_hi[k_t])
+            if 0 < hi < len(t_raw):
+                gap = float(t_raw[hi] - t_raw[hi - 1])
+                if gap > 0.35 and (t[k_t] - t_raw[hi - 1]) > 0.12 and (t_raw[hi] - t[k_t]) > 0.12:
+                    ms[k_t] = max(ms[k_t], 3.5)
+    xs, vx, _ = rts_smoother_1d(t, xs, ms, process_std)
+    ys, vy, _ = rts_smoother_1d(t, ys, ms, process_std)
 
     speed = np.hypot(vx, vy)
     s_path = _arc_lengths(xs, ys)

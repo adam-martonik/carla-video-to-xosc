@@ -16,12 +16,12 @@ import subprocess
 
 from agents.map_builder import find_netconvert
 from agents.road_frame import RoadFrame, lane_offset
+from agents.vehicle_types import VEHICLE_HALF_LEN, VEHICLE_TYPES
 
 W = 3.5                 # lane width
 S_START = 15.0          # distance along a straight road where the ego car starts
 CAR_LEN = 4.8
 HALF_J = None           # set per road
-VEHICLE_TYPES = ("car", "suv", "truck", "van", "motorcycle", "bike")
 TRAFFIC_TYPES = ("car", "suv", "car", "car", "van")
 TRAFFIC_LANES = ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")
 MAX_TRAFFIC = 12
@@ -490,7 +490,6 @@ def _interp(t, ts, vs):
 
 CORRIDOR_HALF_D = 2.0        # a replayed vehicle closer than this across the road ...
 CORRIDOR_HALF_S = 8.0        # ... and this along it to where a crash vehicle will be is in its way
-VEHICLE_HALF_LEN = {"car": 2.4, "suv": 2.5, "van": 2.8, "truck": 4.8, "motorcycle": 1.1, "bike": 0.9}
 
 
 def _in_corridor(times, ss, ds, corridors):
@@ -705,7 +704,7 @@ def _smooth_lane_offsets(road, s_list, lat_list, back, hyst=0.7, trans_m=25.0):
     return out
 
 
-def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, corridors=(), duration_s=15.0):
+def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, corridors=(), duration_s=15.0, shoulder_m=SHOULDER_M):
     """Vehicles measured in the video (agents/vehicle_tracks via spec.replay) replayed along their paths: path [t, s, d] in
     simulation time, metres along the road from the ego start and metres left of the ego lane centre. A vehicle first seen after
     the start is put where its first speed says it was at t = 0 (or spawned when it enters the road via spawn_at_s); it drives its
@@ -724,43 +723,50 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
         if len(path) < 2:
             continue
         ts, ss, ds = [p[0] for p in path], [p[1] for p in path], [p[2] for p in path]
-        back = r["kind"] == "oncoming" or (r["kind"] != "parked" and ss[-1] < ss[0])
+        is_free_path = r["kind"] in ("crossing", "turning")
+        back = (not is_free_path) and (r["kind"] == "oncoming" or (r["kind"] != "parked" and ss[-1] < ss[0]))
         sp = [p for p in r.get("speed") or [] if p[0] >= 0.0]
         v_first = (ss[1] - ss[0]) / max(ts[1] - ts[0], 1e-3)
         v_ext = ((-1.0 if back else 1.0) * (sp[0][1] / 3.6)) if sp else v_first
         v_ext = max(-28.0, min(28.0, v_ext))
+        spawn_t = 0.0
+        spawn_at_s = None
         if r["kind"] == "parked":
             s0, d0 = ss[0], ds[0]
+        elif is_free_path:
+            s0, d0 = ss[0], ds[0]
+            if ts[0] > 0.25:
+                spawn_at_s = round(ts[0], 2)
+                spawn_t = spawn_at_s
         elif ts[0] > 0.0:
             s0, d0 = ss[0] - v_ext * ts[0], ds[0]
         else:
             s0, d0 = _interp(0.0, ts, ss), _interp(0.0, ts, ds)
         s_road = s_ego0 + s0
         s_obs0 = s_ego0 + ss[0]
-        spawn_t = 0.0
-        spawn_at_s = None
         vtype_r = r["type"] if r["type"] in VEHICLE_TYPES else "car"
         if corridors:
             v_last = (ss[-1] - ss[-2]) / max(ts[-1] - ts[-2], 1e-3)
+            vd_last = (ds[-1] - ds[-2]) / max(ts[-1] - ts[-2], 1e-3) if is_free_path else 0.0
             t_obs0 = max(ts[0], 0.0)
             if r["kind"] == "parked":
                 obs_t, obs_s, obs_d = [k * 0.5 for k in range(40)], [s0] * 40, [d0] * 40
             elif ts[-1] >= t_obs0:
                 n_obs = max(int((ts[-1] - t_obs0) / 0.25) + 1, 2)
                 in_t = [t_obs0 + (ts[-1] - t_obs0) * k / (n_obs - 1) for k in range(n_obs)]
-                post = [ts[-1] + 0.25 * k for k in range(1, 41)]
+                post = [ts[-1] + 0.25 * k for k in range(1, 21 if is_free_path else 41)]
                 obs_t = in_t + post
                 obs_s = [_interp(t_, ts, ss) for t_ in in_t] + [ss[-1] + v_last * (t_ - ts[-1]) for t_ in post]
-                obs_d = [_interp(t_, ts, ds) for t_ in in_t] + [ds[-1]] * len(post)
+                obs_d = [_interp(t_, ts, ds) for t_ in in_t] + [ds[-1] + vd_last * (t_ - ts[-1]) for t_ in post]
             else:
-                post = [ts[-1] + 0.25 * k for k in range(1, 41)]
+                post = [ts[-1] + 0.25 * k for k in range(1, 21 if is_free_path else 41)]
                 obs_t = post
                 obs_s = [ss[-1] + v_last * (t_ - ts[-1]) for t_ in post]
-                obs_d = [ds[-1]] * len(post)
+                obs_d = [ds[-1] + vd_last * (t_ - ts[-1]) for t_ in post]
             if _in_corridor(obs_t, obs_s, obs_d, corridors):
                 notes.append("%s: in the way of a crash vehicle before the crash, not replayed" % r["id"])
                 continue
-        if r["kind"] != "parked" and ts[0] > 0.0 and 3.0 <= s_road <= road.length - 5.0:
+        if r["kind"] != "parked" and not is_free_path and ts[0] > 0.0 and 3.0 <= s_road <= road.length - 5.0:
             def _t0_slot_ok(s0_try, v_try):
                 sr = s_ego0 + s0_try
                 if not 3.0 <= sr <= road.length - 5.0:
@@ -795,7 +801,7 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
                     if found:
                         break
         if not 3.0 <= s_road <= road.length - 5.0:
-            if r["kind"] != "parked" and ts[0] > 0.0 and 3.0 <= s_obs0 <= road.length - 5.0:
+            if r["kind"] != "parked" and not is_free_path and ts[0] > 0.0 and 3.0 <= s_obs0 <= road.length - 5.0:
                 if s_road < 3.0 and not back and v_ext > 0.5:
                     s_enter = 5.0
                     t_enter = (s_enter - s_road) / v_ext
@@ -812,19 +818,59 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
                         spawn_t = spawn_at_s
                         s_road = s_enter
                         s0 = s_enter - s_ego0
+                # Dynamic entry fallback: spawn at first observed time/position rather than dropping the vehicle
+                if spawn_at_s is None and ts[0] > 0.25:
+                    spawn_at_s = round(ts[0], 2)
+                    spawn_t = spawn_at_s
+                    s_road = s_obs0
+                    s0 = ss[0]
+                    d0 = ds[0]
             if spawn_at_s is None and not 3.0 <= s_road <= road.length - 5.0:
                 notes.append("%s: measured start outside the road, not replayed" % r["id"])
                 continue
-        if corridors and r["kind"] != "parked" and ts[0] > spawn_t:
+        if corridors and r["kind"] != "parked" and not is_free_path and ts[0] > spawn_t:
             pre = [spawn_t + k * 0.25 for k in range(int(max(ts[0] - spawn_t, 0.0) / 0.25) + 1)]
             if _in_corridor(pre, [s0 + v_ext * (t_ - spawn_t) for t_ in pre], [d0] * len(pre), corridors):
-                notes.append("%s: in the way of a crash vehicle before the crash, not replayed" % r["id"])
-                continue
+                # Instead of dropping mid-clip vehicles whose back-extrapolation crossed the crash corridor,
+                # spawn them dynamically when they actually appear at ts[0].
+                if ts[0] > 0.25 and 3.0 <= s_obs0 <= road.length - 5.0:
+                    spawn_at_s = round(ts[0], 2)
+                    spawn_t = spawn_at_s
+                    s_road = s_obs0
+                    s0, d0 = ss[0], ds[0]
+                else:
+                    notes.append("%s: in the way of a crash vehicle before the crash, not replayed" % r["id"])
+                    continue
         lat = d_ego + d0
-        if not _on_carriageway(road, s_road, lat, r["kind"]):
-            notes.append("%s: off the roads of the scene (%.1f m across), not replayed" % (r["id"], lat))
-            continue
-        if r["kind"] == "parked":
+        if not is_free_path and not _on_carriageway(road, s_road, lat, r["kind"]):
+            if r["kind"] != "parked" and ts[0] > 0.25 and 3.0 <= s_obs0 <= road.length - 5.0 and _on_carriageway(road, s_obs0, d_ego + ds[0], r["kind"]):
+                spawn_at_s = round(ts[0], 2)
+                spawn_t = spawn_at_s
+                s_road, s0, d0, lat = s_obs0, ss[0], ds[0], d_ego + ds[0]
+            else:
+                notes.append("%s: off the roads of the scene (%.1f m across), not replayed" % (r["id"], lat))
+                continue
+        if is_free_path:
+            # On a straight road (no side-street asphalt), only replay crossing/turning vehicles that actually traverse
+            # the paved roadway (>= 50% of observed points and >= 2 points within 2 m of the driving lanes), preventing
+            # off-road parking-lot / yard tracks from driving randomly across grass.
+            opp_edge_fp = 0.0 if road.one_way else road.Lw * W
+            n_on_road = sum(
+                1 for s_i, d_i in zip(ss, ds)
+                if (road.right_edge_d(s_ego0 + s_i) - 0.5) <= (d_ego + d_i) <= (opp_edge_fp + 0.5)
+            )
+            if n_on_road < 2 or n_on_road < 0.6 * len(ss):
+                notes.append("%s: off the roads of the scene (%.1f m across), not replayed" % (r["id"], lat))
+                continue
+            pad_fp = min(float(shoulder_m), 1.5)
+            lat_lo_fp = road.right_edge_d(s_road) - pad_fp
+            lat_hi_fp = opp_edge_fp + pad_fp
+            lat0 = max(lat_lo_fp, min(lat_hi_fp, lat))
+            x_a, y_a = road.frame.to_xy(s_road, lat0)
+            lat1 = max(road.right_edge_d(s_ego0 + ss[1]) - pad_fp, min(opp_edge_fp + pad_fp, d_ego + ds[1]))
+            x_b, y_b = road.frame.to_xy(s_ego0 + ss[1], lat1)
+            heading = math.degrees(math.atan2(y_b - y_a, x_b - x_a)) if math.hypot(x_b - x_a, y_b - y_a) > 0.05 else road.lane_heading(s_road)
+        elif r["kind"] == "parked":
             opp_edge = 0.0 if road.one_way else road.Lw * W
             if road.right_edge_d(s_road) <= lat <= opp_edge:
                 on_opp = lat > 0.0 and not road.one_way
@@ -836,15 +882,30 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
         else:
             lat0 = snap_lane(road, s_road, lat, back)
             heading = road.lane_heading(s_road) + (180.0 if back else 0.0)
-        too_close = False
-        for ps, pd, pt, ptype in placed_sd:
-            need_gap = VEHICLE_HALF_LEN.get(vtype_r, 2.4) + VEHICLE_HALF_LEN.get(ptype, 2.4) + 3.5
-            if abs(spawn_t - pt) < 1.5 and abs(s_road - ps) < need_gap and abs(lat0 - pd) < 2.4:
-                too_close = True
-                break
-        if too_close:
-            notes.append("%s: too close to a vehicle already placed, not replayed" % r["id"])
-            continue
+
+        def _is_too_close(sr_chk, lat_chk, st_chk):
+            for ps, pd, pt, ptype in placed_sd:
+                need_gap = VEHICLE_HALF_LEN.get(vtype_r, 2.4) + VEHICLE_HALF_LEN.get(ptype, 2.4) + 3.5
+                if abs(st_chk - pt) < 1.5 and abs(sr_chk - ps) < need_gap and abs(lat_chk - pd) < 2.4:
+                    return True
+            return False
+
+        if _is_too_close(s_road, lat0, spawn_t):
+            # Dynamic spawn fallback for mid-clip entrants blocked at t = 0
+            if (not is_free_path and r["kind"] != "parked" and spawn_t <= 0.0 and ts[0] > 0.25
+                    and 3.0 <= s_obs0 <= road.length - 5.0 and _on_carriageway(road, s_obs0, d_ego + ds[0], r["kind"])):
+                lat_fb = snap_lane(road, s_obs0, d_ego + ds[0], back)
+                if not _is_too_close(s_obs0, lat_fb, round(ts[0], 2)):
+                    spawn_at_s = round(ts[0], 2)
+                    spawn_t = spawn_at_s
+                    s_road, s0, d0, lat0 = s_obs0, ss[0], ds[0], lat_fb
+                    heading = road.lane_heading(s_road) + (180.0 if back else 0.0)
+                else:
+                    notes.append("%s: too close to a vehicle already placed, not replayed" % r["id"])
+                    continue
+            else:
+                notes.append("%s: too close to a vehicle already placed, not replayed" % r["id"])
+                continue
         x0, y0 = road.frame.to_xy(s_road, lat0)
         vid = "v%d" % n
         n += 1
@@ -857,17 +918,20 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
         else:
             pts = [(s0, d0)] + [(s_, d_) for t_, s_, d_ in zip(ts, ss, ds) if t_ > spawn_t]
             s_end, d_end = pts[-1]
-            step = -4.0 if back else 4.0
-            s_c = s_end
-            while (s_c + step >= 3.0 - s_ego0) if back else (s_c + step <= road.end_s - s_ego0):
-                s_c += step
-                pts.append((s_c, d_end))
-            dense = [pts[0]]                       # a point every 4 m along the road: a long chord would cut a bend
-            for (sa, da), (sb, db) in zip(pts, pts[1:]):
-                n_in = max(int(math.ceil(abs(sb - sa) / 4.0)), 1)
-                dense += [(sa + (sb - sa) * i / n_in, da + (db - da) * i / n_in) for i in range(1, n_in + 1)]
-            sm_lats = _smooth_lane_offsets(road, [s_ego0 + s_ for s_, _ in dense], [d_ego + d_ for _, d_ in dense], back)
-            poly = [list(road.frame.to_xy(s_ego0 + s_, lat_i)) for (s_, _), lat_i in zip(dense, sm_lats)]
+            if not is_free_path:
+                step = -4.0 if back else 4.0
+                s_c = s_end
+                while (s_c + step >= 3.0 - s_ego0) if back else (s_c + step <= road.end_s - s_ego0):
+                    s_c += step
+                    pts.append((s_c, d_end))
+                dense = [pts[0]]                       # a point every 4 m along the road: a long chord would cut a bend
+                for (sa, da), (sb, db) in zip(pts, pts[1:]):
+                    n_in = max(int(math.ceil(abs(sb - sa) / 4.0)), 1)
+                    dense += [(sa + (sb - sa) * i / n_in, da + (db - da) * i / n_in) for i in range(1, n_in + 1)]
+                sm_lats = _smooth_lane_offsets(road, [s_ego0 + s_ for s_, _ in dense], [d_ego + d_ for _, d_ in dense], back)
+                poly = [list(road.frame.to_xy(s_ego0 + s_, lat_i)) for (s_, _), lat_i in zip(dense, sm_lats)]
+            else:
+                poly = [list(road.frame.to_xy(s_ego0 + s_, d_ego + d_)) for s_, d_ in pts]
             v0 = abs(v_ext) * 3.6 if ts[0] > spawn_t or not sp else sp[0][1]
             prof = [[spawn_t, round(v0, 1)]] + [p for p in sp if p[0] > spawn_t]
             v0 = float(v0)
@@ -876,12 +940,14 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
             if spawn_at_s is not None and spawn_at_s > 0.0:
                 plan["spawn_at_s"] = spawn_at_s
             v_last_obs = (ss[-1] - ss[-2]) / max(ts[-1] - ts[-2], 1e-3)
-            v_post = ((-1.0 if back else 1.0) * max(sp[-1][1] / 3.6, 2.0)) if sp else v_last_obs
+            vd_last_obs = (ds[-1] - ds[-2]) / max(ts[-1] - ts[-2], 1e-3)
+            v_post = v_last_obs if is_free_path else (((-1.0 if back else 1.0) * max(sp[-1][1] / 3.6, 2.0)) if sp else v_last_obs)
             v_post = max(-28.0, min(28.0, v_post))
+            vd_post = max(-15.0, min(15.0, vd_last_obs)) if is_free_path else 0.0
             kin_candidates.append({
-                "vid": vid, "rid": r["id"], "type": vtype_r, "back": back, "spawn_t": spawn_t,
-                "ts_raw": ts, "ss_raw": ss, "ds_raw": ds, "s0": s0, "d0": d0,
-                "v_ext": v_ext, "v_post": v_post,
+                "vid": vid, "rid": r["id"], "type": vtype_r, "back": back, "free_path": is_free_path,
+                "spawn_t": spawn_t, "ts_raw": ts, "ss_raw": ss, "ds_raw": ds, "s0": s0, "d0": d0,
+                "v_ext": v_ext, "v_post": v_post, "vd_post": vd_post,
             })
         if r.get("color"):
             plan["color"] = color_rgb(r["color"])
@@ -896,8 +962,33 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
         br_left = bool(br_sec and br_sec["branch"]["side"] == "left")
         br_edge_d = (-br_sec["m"] * W) if (br_sec and br_left) else (-(br_sec["m"] + br_sec["n"]) * W if br_sec else None)
         kin_tracks = []
+        free_tracks = []
         for kc in kin_candidates:
             ts_r, ss_r, ds_r = kc["ts_raw"], kc["ss_raw"], kc["ds_raw"]
+            if kc.get("free_path"):
+                # Keep crossing/turning vehicles on their smoothed (s(t), d(t)) path, clipped to paved road + shoulder
+                # so no straight-road vehicle drives onto off-road grass.
+                s_arr, d_arr = [None] * len(ts_grid), [None] * len(ts_grid)
+                t_stop = min(ts_r[-1] + 2.0, duration_s + 2.0)
+                opp_edge_g = 0.0 if road.one_way else road.Lw * W
+                pad_g = min(float(shoulder_m), 1.5)
+                for idx_g, tg in enumerate(ts_grid):
+                    if tg < kc["spawn_t"] - 1e-6 or tg > t_stop + 1e-6:
+                        continue
+                    if tg <= ts_r[0]:
+                        sg, dg = s_ego0 + ss_r[0], d_ego + ds_r[0]
+                    elif tg <= ts_r[-1]:
+                        sg = s_ego0 + _interp(tg, ts_r, ss_r)
+                        dg = d_ego + _interp(tg, ts_r, ds_r)
+                    else:
+                        sg = s_ego0 + ss_r[-1] + kc["v_post"] * (tg - ts_r[-1])
+                        dg = d_ego + ds_r[-1] + kc["vd_post"] * (tg - ts_r[-1])
+                    if 3.0 <= sg <= road.end_s and (road.right_edge_d(sg) - pad_g) <= dg <= (opp_edge_g + pad_g):
+                        s_arr[idx_g] = sg
+                        d_arr[idx_g] = dg
+                free_tracks.append({"id": kc["rid"], "vid": kc["vid"], "type": kc["type"], "back": False,
+                                    "free_path": True, "ts": ts_grid, "ss": s_arr, "ds": d_arr})
+                continue
             d_span = (max(ds_r) - min(ds_r)) if ds_r else 0.0
             on_branch = False
             if br_sec is not None and ds_r and ss_r:
@@ -931,20 +1022,48 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
                     s_arr[idx_g] = sg
                     d_arr[idx_g] = dg
             kin_tracks.append({"id": kc["rid"], "vid": kc["vid"], "type": kc["type"], "back": kc["back"],
-                               "ts": ts_grid, "ss": s_arr, "ds": d_arr})
-        enforce_replay_headway(kin_tracks, static_obstacles=static_obs)
-        for kt_d in kin_tracks:
+                               "free_path": False, "ts": ts_grid, "ss": s_arr, "ds": d_arr})
+        if kin_tracks:
+            enforce_replay_headway(kin_tracks, static_obstacles=static_obs)
+        for kt_d in kin_tracks + free_tracks:
             ts_k, ss_k, ds_k = kt_d["ts"], kt_d["ss"], kt_d["ds"]
             act_k = [i for i in range(len(ts_k)) if ss_k[i] is not None and ds_k[i] is not None]
-            if len(act_k) >= 2:
+            if not kt_d.get("free_path") and len(act_k) >= 2:
                 prev_t, prev_s, d_cur = ts_k[act_k[0]], ss_k[act_k[0]], ds_k[act_k[0]]
+                leave_j_k = (
+                    (list(range(br_prev["m"], br_sec["m"])) if br_left else list(range(br_sec["m"] + br_sec["n"], br_prev["m"] + br_prev["n"])))
+                    if (br_sec is not None and br_prev is not None) else []
+                )
                 for idx_k in act_k[1:]:
                     dt_k = max(ts_k[idx_k] - prev_t, 1e-3)
-                    step_s = abs(ss_k[idx_k] - prev_s)
-                    max_dd = 0.0 if step_s < 0.4 else min(1.8 * dt_k, 0.22 * step_s)
+                    s_cur_k = ss_k[idx_k]
+                    step_s = abs(s_cur_k - prev_s)
+                    # Include the diverging branch road's own lateral sweep so high-speed branch vehicles
+                    # stay centered on the diverging asphalt instead of lagging behind onto the grass gore.
+                    br_dd = 0.0
+                    if br_sec is not None and s_cur_k > br_sec["s0"]:
+                        s_b_k = br_sec["s0"]
+                        f0_k = DIVERGE_D_M * _smooth((max(prev_s, s_b_k) - s_b_k) / DIVERGE_LEN_M)
+                        f1_k = DIVERGE_D_M * _smooth((s_cur_k - s_b_k) / DIVERGE_LEN_M)
+                        br_dd = abs(f1_k - f0_k)
+                    max_dd = 0.0 if step_s < 0.4 else (min(1.8 * dt_k, 0.22 * step_s) + 1.2 * br_dd)
                     d_cur = d_cur + max(-max_dd, min(max_dd, ds_k[idx_k] - d_cur))
+                    # Hard no-grass-gore guard: never let rate-limiting leave a vehicle in the unpaved wedge
+                    # between the continuing carriageway and a diverging branch.
+                    if br_sec is not None and leave_j_k and s_cur_k > br_sec["s0"]:
+                        f_cur = DIVERGE_D_M * _smooth((s_cur_k - br_sec["s0"]) / DIVERGE_LEN_M)
+                        if br_left:
+                            main_edge = -br_sec["m"] * W
+                            br_inner = -(max(leave_j_k) + 1) * W + f_cur
+                            if main_edge < d_cur < br_inner:
+                                d_cur = ds_k[idx_k]
+                        else:
+                            main_edge = -(br_sec["m"] + br_sec["n"]) * W
+                            br_inner = -min(leave_j_k) * W - f_cur
+                            if br_inner < d_cur < main_edge:
+                                d_cur = ds_k[idx_k]
                     ds_k[idx_k] = d_cur
-                    prev_t, prev_s = ts_k[idx_k], ss_k[idx_k]
+                    prev_t, prev_s = ts_k[idx_k], s_cur_k
             vid, rid = kt_d["vid"], kt_d["id"]
             pts_ok = [(t_g, s_g, d_g) for t_g, s_g, d_g in zip(ts_k, ss_k, ds_k)
                       if s_g is not None and d_g is not None]
@@ -964,6 +1083,7 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
             xys = [road.frame.to_xy(p[1], p[2]) for p in pts_ok]
             _wrap = lambda a: ((a + 180.0) % 360.0) - 180.0
             kt_rows = []
+            is_fp = bool(kt_d.get("free_path"))
             for j, (t_g, s_g, d_g) in enumerate(pts_ok):
                 x_j, y_j = xys[j]
                 if j + 1 < len(pts_ok):
@@ -975,21 +1095,218 @@ def _replay_agents(replay, road, lane_idx, s_ego0, agents, plan_agents, idmap, c
                 step_dist = math.hypot(dx_j, dy_j)
                 spd_j = step_dist / dt_j
                 h_road = road.lane_heading(s_g) + (180.0 if kt_d["back"] else 0.0)
-                if step_dist > 0.1:
-                    h_raw = math.degrees(math.atan2(dy_j, dx_j))
-                    dh_road = max(-18.0, min(18.0, _wrap(h_raw - h_road)))
-                    blend = 1.0 if step_dist >= 0.4 else (step_dist - 0.1) / 0.3
-                    h_des = h_road + blend * dh_road
+                if is_fp:
+                    if step_dist > 0.08:
+                        h_des = math.degrees(math.atan2(dy_j, dx_j))
+                    else:
+                        h_des = kt_rows[-1][3] if kt_rows else h_road
+                    max_yaw_rate = 65.0
                 else:
-                    h_des = h_road
+                    if step_dist > 0.1:
+                        h_raw = math.degrees(math.atan2(dy_j, dx_j))
+                        dh_road = max(-18.0, min(18.0, _wrap(h_raw - h_road)))
+                        blend = 1.0 if step_dist >= 0.4 else (step_dist - 0.1) / 0.3
+                        h_des = h_road + blend * dh_road
+                    else:
+                        h_des = h_road
+                    max_yaw_rate = 30.0
                 if kt_rows:
-                    dh = max(-30.0 * dt_j, min(30.0 * dt_j, _wrap(h_des - kt_rows[-1][3])))
+                    dh = max(-max_yaw_rate * dt_j, min(max_yaw_rate * dt_j, _wrap(h_des - kt_rows[-1][3])))
                     h_j = _wrap(kt_rows[-1][3] + dh)
                 else:
                     h_j = _wrap(h_des)
                 kt_rows.append([round(t_g, 2), round(x_j, 2), round(y_j, 2), round(h_j, 1), round(spd_j, 2)])
             agents[vid]["x"], agents[vid]["y"], agents[vid]["heading"] = kt_rows[0][1], kt_rows[0][2], kt_rows[0][3]
             plan_agents[vid]["kinematic_track"] = kt_rows
+    return notes
+
+
+def _replay_crossroad_agents(replay, road, lane_idx, ego_start, agents, plan_agents, idmap,
+                             corridors_2d=(), duration_s=15.0):
+    """Replay measured dashcam vehicles on a crossroad map.
+    Road-frame (s ahead of ego_start, d left of ego lane) maps to SUMO crossroad world coordinates
+    (wx = ego_x - d, wy = ego_y0 + s), since ego drives northbound (+y, heading 90 deg)."""
+    from agents.scene_spec import color_rgb
+
+    notes = []
+    ego_x, ego_y0 = float(ego_start[0]), float(ego_start[1])
+    cx, cy = float(road.C[0]), float(road.C[1])
+    arm_w = road.L * W
+    placed_xy = [
+        (float(a["x"]), float(a["y"]), float((plan_agents.get(vid_) or {}).get("spawn_at_s") or 0.0), a.get("type", "car"))
+        for vid_, a in agents.items()
+    ]
+    n = len(agents) + 1
+    _wrap = lambda a: ((a + 180.0) % 360.0) - 180.0
+
+    def _in_corridor_2d(pts_txy):
+        for entry in corridors_2d:
+            if len(entry) == 6:
+                t_lo, t_hi, fn_xy, h_deg, half_long, half_lat = entry
+                hr = math.radians(float(h_deg))
+                ch, sh = math.cos(hr), math.sin(hr)
+                for tg, wx, wy in pts_txy:
+                    if t_lo <= tg <= t_hi:
+                        qx, qy = fn_xy(tg)
+                        dx, dy = wx - qx, wy - qy
+                        along = abs(dx * ch + dy * sh)
+                        across = abs(-dx * sh + dy * ch)
+                        if along < half_long and across < half_lat:
+                            return True
+            else:
+                t_lo, t_hi, fn_xy, rad = entry
+                for tg, wx, wy in pts_txy:
+                    if t_lo <= tg <= t_hi:
+                        qx, qy = fn_xy(tg)
+                        if math.hypot(wx - qx, wy - qy) < rad:
+                            return True
+        return False
+
+    def _snap_crossroad_static(wx, wy, kind):
+        # Snap parked/queued vehicles onto valid north/south or east/west lanes outside the junction box
+        if abs(wx - cx) <= arm_w + 1.5 and abs(wy - cy) > road.half_j - 1.5:
+            if wx >= cx:
+                ks = [road.northbound_x(k) for k in range(road.L)]
+                best_x = min(ks, key=lambda xv: abs(xv - wx))
+                best_y = min(wy, cy - road.half_j - 2.5) if wy < cy else max(wy, cy + road.half_j + 2.5)
+                return best_x, best_y, 90.0
+            ks = [road.southbound_x(k) for k in range(road.L)]
+            best_x = min(ks, key=lambda xv: abs(xv - wx))
+            best_y = max(wy, cy + road.half_j + 2.5) if wy > cy else min(wy, cy - road.half_j - 2.5)
+            return best_x, best_y, -90.0
+        if abs(wy - cy) <= arm_w + 1.5 and abs(wx - cx) > road.half_j - 1.5:
+            if wy <= cy:
+                ks = [road.eastbound_y(k) for k in range(road.L)]
+                best_y = min(ks, key=lambda yv: abs(yv - wy))
+                best_x = min(wx, cx - road.half_j - 2.5) if wx < cx else max(wx, cx + road.half_j + 2.5)
+                return best_x, best_y, 0.0
+            ks = [road.westbound_y(k) for k in range(road.L)]
+            best_y = min(ks, key=lambda yv: abs(yv - wy))
+            best_x = max(wx, cx + road.half_j + 2.5) if wx > cx else min(wx, cx - road.half_j - 2.5)
+            return best_x, best_y, 180.0
+        return None
+
+    for r in replay:
+        path = [p for p in r["path"] if p[0] >= -0.5]
+        if len(path) < 2:
+            continue
+        ts = [float(p[0]) for p in path]
+        xs = [ego_x - float(p[2]) for p in path]
+        ys = [ego_y0 + float(p[1]) for p in path]
+        vtype_r = r["type"] if r["type"] in VEHICLE_TYPES else "car"
+        kind = r.get("kind", "same")
+
+        # Keep inside crossroad map bounds
+        if not (cx - 95.0 <= xs[0] <= cx + 95.0 and cy - 95.0 <= ys[0] <= cy + 95.0):
+            notes.append("%s: outside crossroad map bounds, not replayed" % r["id"])
+            continue
+
+        if kind == "parked":
+            snapped = _snap_crossroad_static(xs[0], ys[0], kind)
+            if snapped is None:
+                notes.append("%s: parked off crossroad arms, not replayed" % r["id"])
+                continue
+            x0, y0, h0 = snapped
+            if _in_corridor_2d([(k * 0.5, x0, y0) for k in range(int(duration_s * 2) + 1)]):
+                notes.append("%s: in the way of a crash vehicle on crossroad, not replayed" % r["id"])
+                continue
+            too_close = False
+            for px, py, pt, ptype in placed_xy:
+                need = VEHICLE_HALF_LEN.get(vtype_r, 2.4) + VEHICLE_HALF_LEN.get(ptype, 2.4) + 2.0
+                if math.hypot(x0 - px, y0 - py) < need:
+                    too_close = True
+                    break
+            if too_close:
+                notes.append("%s: too close to existing crossroad actor, not replayed" % r["id"])
+                continue
+            vid = "v%d" % n
+            n += 1
+            agents[vid] = {"type": vtype_r, "x": round(x0, 2), "y": round(y0, 2), "heading": h0}
+            placed_xy.append((x0, y0, 0.0, vtype_r))
+            idmap[r["id"]] = vid
+            plan = {"mode": "static", "replay": r["id"]}
+            if r.get("color"):
+                plan["color"] = color_rgb(r["color"])
+            plan_agents[vid] = plan
+            continue
+
+        # Moving crossroad vehicle: build kinematic_track over observed + smoothly extended window
+        spawn_t = round(max(0.0, ts[0]), 2) if ts[0] > 0.25 else 0.0
+        dt_last = max(ts[-1] - ts[-2], 0.1)
+        vx_last = max(-25.0, min(25.0, (xs[-1] - xs[-2]) / dt_last))
+        vy_last = max(-25.0, min(25.0, (ys[-1] - ys[-2]) / dt_last))
+        ts_grid = [round(spawn_t + 0.2 * k, 2) for k in range(int(round((duration_s + 2.0 - spawn_t) / 0.2)) + 1)]
+        pts_txy = []
+        for tg in ts_grid:
+            if tg <= ts[0]:
+                wx, wy = xs[0], ys[0]
+            elif tg <= ts[-1]:
+                wx, wy = _interp(tg, ts, xs), _interp(tg, ts, ys)
+            else:
+                wx = xs[-1] + vx_last * (tg - ts[-1])
+                wy = ys[-1] + vy_last * (tg - ts[-1])
+            if not (cx - 95.0 <= wx <= cx + 95.0 and cy - 95.0 <= wy <= cy + 95.0):
+                break
+            # Keep on road arms or inside junction box (allow 3 m shoulder margin)
+            on_ns = abs(wx - cx) <= arm_w + 3.0
+            on_ew = abs(wy - cy) <= arm_w + 3.0
+            if not (on_ns or on_ew):
+                if pts_txy:
+                    break
+                continue
+            pts_txy.append((tg, wx, wy))
+        if len(pts_txy) < 2:
+            notes.append("%s: off crossroad arms, not replayed" % r["id"])
+            continue
+        if _in_corridor_2d(pts_txy):
+            notes.append("%s: in the way of a crash vehicle on crossroad, not replayed" % r["id"])
+            continue
+        x0, y0 = pts_txy[0][1], pts_txy[0][2]
+        st0 = pts_txy[0][0]
+        too_close = False
+        for px, py, pt, ptype in placed_xy:
+            need = VEHICLE_HALF_LEN.get(vtype_r, 2.4) + VEHICLE_HALF_LEN.get(ptype, 2.4) + 2.5
+            if abs(st0 - pt) < 1.5 and math.hypot(x0 - px, y0 - py) < need:
+                too_close = True
+                break
+        if too_close:
+            notes.append("%s: too close to existing crossroad actor, not replayed" % r["id"])
+            continue
+        kt_rows = []
+        for j, (tg, wx, wy) in enumerate(pts_txy):
+            if j + 1 < len(pts_txy):
+                dt_j = max(pts_txy[j + 1][0] - tg, 1e-3)
+                dx_j, dy_j = pts_txy[j + 1][1] - wx, pts_txy[j + 1][2] - wy
+            else:
+                dt_j = max(tg - pts_txy[j - 1][0], 1e-3)
+                dx_j, dy_j = wx - pts_txy[j - 1][1], wy - pts_txy[j - 1][2]
+            step_d = math.hypot(dx_j, dy_j)
+            spd_j = step_d / dt_j
+            h_des = math.degrees(math.atan2(dy_j, dx_j)) if step_d > 0.08 else (kt_rows[-1][3] if kt_rows else 90.0)
+            if kt_rows:
+                dh = max(-65.0 * dt_j, min(65.0 * dt_j, _wrap(h_des - kt_rows[-1][3])))
+                h_j = _wrap(kt_rows[-1][3] + dh)
+            else:
+                h_j = _wrap(h_des)
+            kt_rows.append([round(tg, 2), round(wx, 2), round(wy, 2), round(h_j, 1), round(spd_j, 2)])
+        vid = "v%d" % n
+        n += 1
+        agents[vid] = {"type": vtype_r, "x": kt_rows[0][1], "y": kt_rows[0][2], "heading": kt_rows[0][3]}
+        placed_xy.append((kt_rows[0][1], kt_rows[0][2], st0, vtype_r))
+        idmap[r["id"]] = vid
+        plan = {
+            "mode": "drive",
+            "speed_kmh": round(kt_rows[0][4] * 3.6, 1),
+            "already_moving": bool(kt_rows[0][4] > 0.8),
+            "avoid": False,
+            "replay": r["id"],
+            "kinematic_track": kt_rows,
+        }
+        if st0 > 0.0:
+            plan["spawn_at_s"] = round(st0, 2)
+        if r.get("color"):
+            plan["color"] = color_rgb(r["color"])
+        plan_agents[vid] = plan
     return notes
 
 
@@ -1100,6 +1417,64 @@ def _road_with_profile(spec, road, s_ego0, d_event, ev_actor, min_length=None):
     return new, k, note
 
 
+def _estimate_polyline_arrival_s(pts_xy, speed_profile, target_idx, v_init_ms=None):
+    """Estimate the realistic CARLA RouteFollower travel time (s) from pts_xy[0] to pts_xy[target_idx],
+    accounting for RouteFollower's 15-waypoint curvature lookahead (A_LAT=3.0 m/s^2) and accel/decel limits."""
+    if not pts_xy or target_idx <= 0:
+        return 0.0
+    n = len(pts_xy)
+    tgt = min(int(target_idx), n - 1)
+    A_LAT, ACC, DEC = 3.0, 3.0, 3.5
+
+    def _prof_v(t_):
+        if not speed_profile:
+            return float(v_init_ms or 6.0)
+        if t_ <= speed_profile[0][0]:
+            return float(speed_profile[0][1]) / 3.6
+        for (t0, v0), (t1, v1) in zip(speed_profile, speed_profile[1:]):
+            if t_ <= t1:
+                return (float(v0) + (float(v1) - float(v0)) * (t_ - t0) / max(t1 - t0, 1e-6)) / 3.6
+        return float(speed_profile[-1][1]) / 3.6
+
+    def _curve_v(idx_i):
+        end = min(idx_i + 15, n - 2)
+        worst = 0.0
+        for k in range(idx_i, end):
+            ax, ay = pts_xy[k]
+            bx, by = pts_xy[k + 1]
+            cx, cy = pts_xy[k + 2]
+            h1 = math.atan2(by - ay, bx - ax)
+            h2 = math.atan2(cy - by, cx - bx)
+            dh = abs((h2 - h1 + math.pi) % (2.0 * math.pi) - math.pi)
+            ds = 0.5 * (math.hypot(bx - ax, by - ay) + math.hypot(cx - bx, cy - by))
+            worst = max(worst, dh / max(ds, 0.5))
+        return max(3.0, math.sqrt(A_LAT / worst)) if worst > 1e-3 else 1e9
+
+    spd = float(v_init_ms) if v_init_ms is not None else _prof_v(0.0)
+    t_acc = 0.0
+    for i in range(tgt):
+        seg = math.hypot(pts_xy[i + 1][0] - pts_xy[i][0], pts_xy[i + 1][1] - pts_xy[i][1])
+        if seg <= 1e-4:
+            continue
+        rem = seg
+        while rem > 1e-4:
+            dt_step = 0.05
+            v_des = min(_prof_v(t_acc), _curve_v(i))
+            if v_des < spd:
+                spd = max(v_des, spd - DEC * dt_step)
+            else:
+                spd = min(v_des, spd + ACC * dt_step)
+            spd = max(spd, 2.0)
+            step_d = spd * dt_step
+            if step_d >= rem:
+                t_acc += rem / spd
+                rem = 0.0
+            else:
+                t_acc += dt_step
+                rem -= step_d
+    return t_acc
+
+
 def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
     os.makedirs(out_dir, exist_ok=True)
     notes = []
@@ -1153,8 +1528,8 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
     elif straight_tp_cross:
         v_c2_est = max(ev2["speed_kmh"] / 3.6, 1.0)
         if straight_tp_ltap:
-            t_c2_need = 4.6 + max(t_shift, 0.0) + max(-(agg_dt or 0.0), 0.0)
-            s_ego0_est = max(65.0, round(v_c2_est * t_c2_need + 10.0, 1))
+            t_c2_need = 6.2 + max(t_shift, 0.0) + max(-(agg_dt or 0.0), 0.0)
+            s_ego0_est = max(65.0, round(v_c2_est * t_c2_need + 12.0, 1))
         elif agg_dt is not None or abs(t_shift) > 1e-6:
             t_c2_need = 3.2 + max(t_shift, 0.0) + max(-(agg_dt or 0.0), 0.0)
             s_ego0_est = max(65.0, round(v_c2_est * t_c2_need + 10.0, 1))
@@ -1313,19 +1688,19 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
         d_conf_tp = lane_offset(road.L, tp_k2)
         if straight_tp_ltap:
             # Oncoming Left-Turn Across Path (LTAP): start driving normally in the inner oncoming lane
-            # (d = +0.5*W, westbound) for 12 m, then execute a smooth 90-degree cubic-Bezier left turn
+            # (d = +0.5*W, westbound) for 10 m, then execute a smooth 90-degree cubic-Bezier left turn
             # across both eastbound lanes through (tp_cross_s, d_conf_tp) and onto the right shoulder.
             d_opp = 0.5 * W
-            r_turn = 10.0
-            l_straight = 12.0
+            r_turn = 11.0
+            l_straight = 10.0
             s_turn = tp_cross_s + r_turn
             s_start_ltap = s_turn + l_straight
             # Segment 1: straight oncoming approach
             seg1 = [(s_start_ltap - 2.0 * j, d_opp) for j in range(int(l_straight / 2.0))]
             # Segment 2: smooth cubic Bezier from (s_turn, d_opp) heading (-1,0) to (tp_cross_s, d_conf_tp) heading (0,-1)
             p0 = (s_turn, d_opp)
-            p1 = (tp_cross_s + 3.5, d_opp)
-            p2 = (tp_cross_s, d_opp - 0.35 * (d_opp - d_conf_tp))
+            p1 = (tp_cross_s + 5.5, d_opp)
+            p2 = (tp_cross_s, d_opp - 0.55 * (d_opp - d_conf_tp))
             p3 = (tp_cross_s, d_conf_tp)
             n_arc = 10
             seg2 = []
@@ -1342,16 +1717,19 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
             v_turn = max(ev_actor["speed_kmh"] / 3.6, 4.5)
             v_app = max(v_turn * 1.45, 30.0 / 3.6)
             arc_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(seg2, seg2[1:]))
-            t_seg1 = l_straight / v_app
-            v_arc_avg = 0.5 * (v_app + v_turn)
-            t_seg2 = arc_len / max(v_arc_avg, 2.0)
-            tp_t_cross = t_seg1 + t_seg2
+            t_seg1_est = l_straight / v_app
+            t_seg2_est = arc_len / max(v_turn, 3.0)
             tp_ltap_prof = [
                 [0.0, round(v_app * 3.6, 1)],
-                [round(max(t_seg1 - 0.2, 0.2), 2), round(v_app * 3.6, 1)],
-                [round(t_seg1 + 0.55 * t_seg2, 2), round(v_turn * 3.6, 1)],
-                [round(tp_t_cross + 3.0, 2), round(v_turn * 3.6, 1)],
+                [round(max(t_seg1_est - 0.2, 0.2), 2), round(v_app * 3.6, 1)],
+                [round(t_seg1_est + 0.55 * t_seg2_est, 2), round(v_turn * 3.6, 1)],
+                [round(t_seg1_est + t_seg2_est + 4.0, 2), round(v_turn * 3.6, 1)],
             ]
+            # Predict exact arrival at (tp_cross_s, d_conf_tp) under CARLA RouteFollower's curve_speed() limit
+            # so c2 arrives at the conflict point simultaneously instead of 2+ seconds early.
+            ltap_xy_est = [road.frame.to_xy(sb, db) for sb, db in tp_ltap_sd]
+            tp_t_cross = _estimate_polyline_arrival_s(ltap_xy_est, tp_ltap_prof, len(seg1) + len(seg2) - 1, v_init_ms=v_app)
+            tp_ltap_prof[-1][0] = round(tp_t_cross + 3.5, 2)
         else:
             tp_t_cross = abs(d_start_tp - d_conf_tp) / max(ev_actor["speed_kmh"] / 3.6, 1.0)
         if agg_dt is None and abs(t_shift) < 1e-6:
@@ -1872,7 +2250,38 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
                     ve = float(p.get("speed_kmh", 0.0)) / 3.6
                     corridors.append((d_ev0 - d_ego_off, lambda t, s0_=s_ev0 - s_ego_rp0, ve_=ve: s0_ + ve_ * t, T + 2.0))
         notes += _replay_agents(spec["replay"], road, lane_idx, s_ego_rp0, agents, plan_agents, idmap,
-                                corridors, duration_s=round(max(T, float(expect.get("time_s") or T)) + 5.0, 1))
+                                corridors, duration_s=round(max(T, float(expect.get("time_s") or T)) + 5.0, 1),
+                                shoulder_m=shoulder_m)
+    elif road.kind == "crossroad" and spec.get("replay"):
+        corridors_2d = []
+        t_c_hi = round(max(T, float(expect.get("time_s") or T)) + 1.5, 2)
+        if plan_agents["v1"].get("mode") == "drive":
+            s_ego_t = _ego_travel(plan_agents["v1"], v_e)
+            # Oriented corridor along ego's northbound lane: half_long=6.5m, half_lat=2.1m (< 3.5m lane spacing!)
+            corridors_2d.append((0.0, t_c_hi, lambda t, ex_=ego_start[0], ey_=ego_start[1], sf_=s_ego_t: (ex_, ey_ + sf_(t)), 90.0, 6.5, 2.1))
+        protected_cr = {idmap.get(ev_actor["id"]) if ev_actor else None,
+                        idmap.get(ev2["id"]) if ev2 else None} | set(dashcam_resolved or ())
+        for vid_c in protected_cr:
+            if not vid_c or vid_c == "v1" or vid_c not in agents or vid_c not in plan_agents:
+                continue
+            p_c = plan_agents[vid_c]
+            if p_c.get("mode") != "drive":
+                continue
+            ax0, ay0 = float(agents[vid_c]["x"]), float(agents[vid_c]["y"])
+            h_deg_c = float(agents[vid_c]["heading"])
+            h_rad = math.radians(h_deg_c)
+            vc_ms = float(p_c.get("speed_kmh", 0.0)) / 3.6
+            t0_c = float((p_c.get("start") or {}).get("t", 0.0))
+            corridors_2d.append((
+                0.0, t_c_hi,
+                lambda t, x0_=ax0, y0_=ay0, vx_=vc_ms * math.cos(h_rad), vy_=vc_ms * math.sin(h_rad), td_=t0_c:
+                    (x0_ + vx_ * max(0.0, t - td_), y0_ + vy_ * max(0.0, t - td_)),
+                h_deg_c, 6.5, 2.2,
+            ))
+        notes += _replay_crossroad_agents(
+            spec["replay"], road, lane_idx, ego_start, agents, plan_agents, idmap,
+            corridors_2d=corridors_2d, duration_s=round(max(T, float(expect.get("time_s") or T)) + 5.0, 1),
+        )
 
     # ---- optional non-conflicting cruisers on an empty diverging branch (only for rich scenes with traffic/replay)
     if road.kind == "straight" and split_index(road) is not None and (spec.get("replay") or any(a["id"].startswith("b") for a in spec.get("actors") or [])):
@@ -1936,6 +2345,10 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
                  "edge_right": "shoulder" if has_straight_cross else spec["road"].get("edge_right", "shoulder"),
                  "edge_left": "shoulder" if has_straight_cross else spec["road"].get("edge_left", "shoulder"),
                  "shoulder_m": shoulder_m}
+    if not has_straight_cross:
+        for bkey in ("barrier_right", "barrier_left"):
+            if spec["road"].get(bkey) in ("jersey", "guardrail", "none"):
+                road_plan[bkey] = spec["road"][bkey]
     if road.kind == "straight" and road.varying:
         road_plan["sections"] = [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in sc.items()} for sc in road.sections]
         road_plan["lanes_opposite"] = road.Lw

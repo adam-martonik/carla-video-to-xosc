@@ -23,16 +23,7 @@ import queue
 
 import numpy as np
 
-# Per-vehicle-class rough physical envelope: (half_len_m, half_width_m, roof_z_m, windshield_x_m, windshield_z_m)
-VEHICLE_DIMENSIONS = {
-    "car":        (2.35, 0.95, 1.48, 1.15, 1.35),
-    "suv":        (2.45, 1.00, 1.78, 1.30, 1.65),
-    "jeep":       (2.45, 1.00, 1.78, 1.30, 1.65),
-    "van":        (2.70, 1.02, 2.15, 1.70, 2.00),
-    "truck":      (3.75, 1.25, 2.85, 2.60, 2.55),
-    "motorcycle": (1.05, 0.40, 1.30, 0.45, 1.25),
-    "bike":       (0.90, 0.30, 1.25, 0.35, 1.25),
-}
+from agents.vehicle_types import VEHICLE_DIMENSIONS
 
 # Canonical smart-car sensor catalog.
 # Positions are specified in normalized vehicle-body fractions (fx, fy, fz_mode) so every camera/LiDAR

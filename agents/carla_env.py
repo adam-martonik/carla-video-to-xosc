@@ -466,7 +466,8 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
             try:
                 for a in self._world.get_actors():
                     tid = getattr(a, "type_id", "")
-                    if tid.startswith(("vehicle.", "walker.", "sensor.", "static.prop.streetbarrier")) and a.id not in seen:
+                    role = (getattr(a, "attributes", None) or {}).get("role_name", "")
+                    if (tid.startswith(("vehicle.", "walker.", "sensor.", "static.prop.streetbarrier")) or role == "road_barrier") and a.id not in seen:
                         ids.append(a.id)
                         seen.add(a.id)
             except Exception:
@@ -637,15 +638,13 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
             x, y, z = a["location"]
             yaw = a["rotation"][1]
             if a["type"] == "pedestrian":
-                bp = bp_lib.filter("walker.pedestrian.*")[0]
+                bp = motion_runner.resolve_carla_blueprint(bp_lib, "pedestrian")
             else:
-                bp = None
-                if aid == self._control_id and use_tesla_bp and a["type"] == "car":
-                    tbps = bp_lib.filter("vehicle.tesla.model3")
-                    if tbps:
-                        bp = tbps[0]
-                if bp is None:
-                    bp = bp_lib.find(motion_runner.VEHICLE_BLUEPRINTS[a["type"]])
+                bp = motion_runner.resolve_carla_blueprint(
+                    bp_lib,
+                    a["type"],
+                    prefer_tesla=bool(aid == self._control_id and use_tesla_bp),
+                )
                 color = pa.get(aid, {}).get("color")
                 if color and bp.has_attribute("color"):
                     bp.set_attribute("color", color)

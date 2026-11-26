@@ -1,0 +1,20 @@
+# Dashcam-tuned BoT-SORT configuration for carla-video-to-xosc (10-15 fps moving camera).
+# Uses sparse optical flow Global Motion Compensation (GMC) to account for ego yaw/pitch/curves
+# plus YOLO backbone auto-ReID features and generous track_buffer for brief occlusions.
+
+tracker_type: botsort
+track_high_thresh: 0.25
+track_low_thresh: 0.08
+new_track_thresh: 0.25
+track_buffer: 45
+match_thresh: 0.80
+fuse_score: True
+
+# Global Motion Compensation for moving dashcam
+gmc_method: sparseOptFlow
+
+# Appearance ReID using detector features ("auto")
+proximity_thresh: 0.45
+appearance_thresh: 0.75
+with_reid: True
+model: auto

@@ -20,15 +20,16 @@ pipeline: values are validated, clamped and defaulted here.
 """
 import copy
 
+from agents.vehicle_types import ACTOR_TYPES, EGO_TYPES, VEHICLE_SYNONYMS
+
 ROAD_TYPES = ("straight", "crossroad")
-EGO_TYPES = ("car", "motorcycle", "truck")
-ACTOR_TYPES = ("car", "suv", "truck", "van", "motorcycle", "bike", "pedestrian")
 RELATIONS = ("ahead", "behind", "beside", "oncoming", "cross_left", "cross_right")
 BEHAVIORS = ("stopped", "driving", "braking", "cutting_in", "turning_left", "turning_right", "crossing")
 EGO_BEHAVIORS = ("cruise", "slow_to_stop", "stopped", "turn_left", "turn_right")
 EVENTS = ("collision", "near_miss", "miss", "none")
 
 EDGES = ("barrier", "shoulder", "open")
+BARRIER_STYLES = ("jersey", "guardrail", "none")
 TRAFFIC_LANES = ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")
 TIME_OF_DAY = ("day", "dawn", "dusk", "night")
 WEATHERS = ("clear", "cloudy", "rain", "storm", "fog")
@@ -88,21 +89,21 @@ def _num(v, lo, hi, default):
     return max(lo, min(hi, x))
 
 
-SYNONYMS = {"motorbike": "motorcycle", "scooter": "motorcycle", "moped": "motorcycle", "bicycle": "bike", "cyclist": "bike",
-            "pickup": "truck", "pickup_truck": "truck", "lorry": "truck", "bus": "truck", "semi": "truck", "minivan": "van",
-            "suv": "suv", "sedan": "car", "vehicle": "car", "pedestrian": "pedestrian", "person": "pedestrian",
-            "walker": "pedestrian", "t-junction": "crossroad", "t_junction": "crossroad", "intersection": "crossroad",
-            "junction": "crossroad", "t-intersection": "crossroad", "highway": "straight", "road": "straight",
-            "left": "cross_left", "right": "cross_right", "front": "ahead", "opposite": "oncoming", "oncoming_traffic": "oncoming"}
+SYNONYMS = {
+    **VEHICLE_SYNONYMS,
+    "t-junction": "crossroad", "t_junction": "crossroad", "intersection": "crossroad",
+    "junction": "crossroad", "t-intersection": "crossroad", "highway": "straight", "road": "straight",
+    "left": "cross_left", "right": "cross_right", "front": "ahead", "opposite": "oncoming", "oncoming_traffic": "oncoming",
+}
 
 
 def _pick(v, allowed, default):
-    v = str(v).strip().lower().replace(" ", "_") if v is not None else ""
+    v = str(v).strip().lower().replace("-", "_").replace(" ", "_") if v is not None else ""
     v = SYNONYMS.get(v, v) if SYNONYMS.get(v, v) in allowed else v
     if v in allowed:
         return v
-    for a in allowed:                     # tolerate near matches such as "t-junction", "pickup"
-        if a in v or v in a and v:
+    for a in sorted(allowed, key=len, reverse=True):    # prefer specific matches ('pickup' before 'truck', 'police' before 'car')
+        if a in v or (v and v in a):
             return a
     return default
 
@@ -182,8 +183,8 @@ def _series(v, lo, hi, width=2):
     return out
 
 
-REPLAY_KINDS = ("same", "oncoming", "parked", "crossing")
-MAX_REPLAY = 30
+REPLAY_KINDS = ("same", "oncoming", "parked", "crossing", "turning")
+MAX_REPLAY = 80
 
 
 def _replay(v):
@@ -197,9 +198,19 @@ def _replay(v):
         path = _series(r.get("path"), -1e6, 1e6, width=3)
         if not path:
             continue
-        out.append({"id": str(r.get("id") or "r%d" % len(out)), "type": _pick(r.get("type"), ACTOR_TYPES, "car"),
-                    "color": color_rgb(r.get("color")), "kind": r.get("kind") if r.get("kind") in REPLAY_KINDS else "same",
-                    "path": path, "speed": _series(r.get("speed"), 0.0, 200.0) or []})
+        item = {
+            "id": str(r.get("id") or "r%d" % len(out)),
+            "type": _pick(r.get("type"), ACTOR_TYPES, "car"),
+            "color": color_rgb(r.get("color")),
+            "kind": r.get("kind") if r.get("kind") in REPLAY_KINDS else "same",
+            "path": path,
+            "speed": _series(r.get("speed"), 0.0, 200.0) or [],
+        }
+        if r.get("type_confidence") is not None:
+            item["type_confidence"] = round(_num(r.get("type_confidence"), 0.0, 1.0, 0.5), 3)
+        if r.get("orientation"):
+            item["orientation"] = str(r.get("orientation"))[:24]
+        out.append(item)
     return out
 
 
@@ -227,9 +238,12 @@ def normalize(obj):
     spec["road"]["lanes_per_direction"] = int(round(_num(road.get("lanes_per_direction"), 1, MAX_LANES, 2)))
     spec["road"]["traffic_signals"] = bool(road.get("traffic_signals", False))
     spec["road"]["one_way"] = _bool(road.get("one_way", False))
-    for side in ("edge_right", "edge_left"):
+    for side, bkey in (("edge_right", "barrier_right"), ("edge_left", "barrier_left")):
         e = str(road.get(side, "")).strip().lower()
         spec["road"][side] = e if e in EDGES else "shoulder"
+        bs = str(road.get(bkey, road.get("barrier_style", "")) or "").strip().lower()
+        if bs in BARRIER_STYLES:
+            spec["road"][bkey] = bs
     spec["road"]["centerline"] = _centerline(road.get("centerline"))
     note = road.get("curve_note")
     spec["road"]["curve_note"] = str(note)[:200] if note else None
@@ -246,7 +260,7 @@ def normalize(obj):
     spec["ego"]["speed_profile"] = _series(ego.get("speed_profile"), 0.0, 130.0)
     actors = []
     for i, a in enumerate(obj.get("actors") or []):
-        if not isinstance(a, dict) or len(actors) >= 6:
+        if not isinstance(a, dict) or len(actors) >= 12:
             continue
         rel = _pick(a.get("relation"), RELATIONS, "ahead")
         act = {
@@ -259,6 +273,8 @@ def normalize(obj):
             "behavior": _pick(a.get("behavior"), BEHAVIORS, "driving"),
             "color": color_rgb(a.get("color")),
         }
+        if a.get("type_confidence") is not None:
+            act["type_confidence"] = round(_num(a.get("type_confidence"), 0.0, 1.0, 0.5), 3)
         m = a.get("measured")
         if isinstance(m, dict):
             meas = {"speed_kmh": _num(m.get("speed_kmh"), 0.0, 130.0, 20.0),

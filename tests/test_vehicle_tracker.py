@@ -17,9 +17,11 @@ def _obs(t, box, x, z, label="black car", vtype="car", color="black"):
 class TestVehicleTracker(unittest.TestCase):
     def test_parse_vehicle_label_maps_colors_and_types(self):
         self.assertEqual(vehicle_tracker.parse_vehicle_label("brown van"), ("brown", "van"))
-        self.assertEqual(vehicle_tracker.parse_vehicle_label("white police car"), ("white", "car"))
+        self.assertEqual(vehicle_tracker.parse_vehicle_label("white police car"), ("white", "police"))
         self.assertEqual(vehicle_tracker.parse_vehicle_label("silver minivan"), ("silver", "van"))
-        self.assertEqual(vehicle_tracker.parse_vehicle_label("gray pickup truck"), ("gray", "truck"))
+        self.assertEqual(vehicle_tracker.parse_vehicle_label("gray pickup truck"), ("gray", "pickup"))
+        self.assertEqual(vehicle_tracker.parse_vehicle_label("yellow school bus"), ("yellow", "bus"))
+        self.assertEqual(vehicle_tracker.parse_vehicle_label("red hatchback"), ("red", "hatchback"))
         self.assertEqual(vehicle_tracker.parse_vehicle_label("dark unknown object"), (None, "car"))
 
     def test_analyze_tracks_detects_third_party_straight_crossing_and_left_ego_lane(self):

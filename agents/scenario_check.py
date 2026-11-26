@@ -145,6 +145,56 @@ def _apply_variant(plan, expect, variant):
             spec["start"] = {"type": "time", "t": round(max(t0 + variant["offset_m"] / 8.0, 0.0), 2)}
         elif spec.get("mode") in ("drive", "static"):
             spec["offset_m"] = float(variant["offset_m"])
+    if "start_delay_s" in variant and spec.get("mode") == "drive":
+        t0 = float((spec.get("start") or {}).get("t", 0.0)) if (spec.get("start") or {}).get("type", "time") == "time" else 0.0
+        spec["start"] = {"type": "time", "t": round(max(t0 + float(variant["start_delay_s"]), 0.0), 2)}
+
+
+def _adaptive_timing_variant(out_dir, scene_id, plan, expect):
+    """When a non-intercept pair misses each other in a collision scenario, inspect the recorded trajectories
+    to find the exact arrival-time mismatch at the paths' geometric crossing point and return a calibrated
+    variant ({'offset_m': ...} or {'start_delay_s': ...}) for the target actor, or None."""
+    actors = expect.get("actors") or []
+    if expect.get("type") != "collision" or len(actors) < 2:
+        return None
+    a_id, b_id = actors[0], actors[1]
+    b_spec = (plan.get("agents") or {}).get(b_id) or {}
+    if b_spec.get("intercept") is not None or b_spec.get("mode") != "drive":
+        return None
+    traj_fn = os.path.join(out_dir, scene_id + "_trajectories.json")
+    if not os.path.exists(traj_fn):
+        return None
+    try:
+        traj = _load(traj_fn)
+        acts = traj.get("actors") or {}
+        sa = (acts.get(a_id) or {}).get("samples") or []
+        sb = (acts.get(b_id) or {}).get("samples") or []
+    except Exception:
+        return None
+    if len(sa) < 5 or len(sb) < 5:
+        return None
+    # Find closest geometric intersection between path of a and path of b (ignoring time)
+    step_a = max(1, len(sa) // 120)
+    step_b = max(1, len(sb) // 120)
+    best = (1e9, 0.0, 0.0, 0.0)
+    for pa in sa[::step_a]:
+        xa, ya, ta = float(pa[1]), float(pa[2]), float(pa[0])
+        for pb in sb[::step_b]:
+            xb, yb, tb = float(pb[1]), float(pb[2]), float(pb[0])
+            d = math.hypot(xa - xb, ya - yb)
+            if d < best[0]:
+                vb = float(pb[5]) if len(pb) > 5 else float(b_spec.get("speed_kmh", 40.0)) / 3.6
+                best = (d, ta, tb, vb)
+    dist_cross, ta_cross, tb_cross, vb = best
+    if dist_cross > 3.5 or vb < 2.0:
+        return None
+    dt_miss = ta_cross - tb_cross   # > 0 means b arrived too early and needs delay / backward shift
+    if abs(dt_miss) < 0.25 or abs(dt_miss) > 8.0:
+        return None
+    if dt_miss > 0.0:
+        # b arrived early -> delaying b's start (or pulling back along lane) makes it arrive on time
+        return {"start_delay_s": round(dt_miss, 2)}
+    return {"offset_m": round(min(30.0, max(2.0, -dt_miss * vb)), 1)}
 
 
 MAX_REPLAY_DROPS = 4      # reruns per variant that take out replayed vehicles in the way of the crash
@@ -173,7 +223,12 @@ def search(out_dir, scene_id, run_fn, max_iter=MAX_ITER, log=print):
     variants = NONE_VARIANTS if expect.get("type") in ("none", "miss") else VARIANTS
     history, best, it = [], None, 0
     dropped = []                                   # replayed vehicles taken out because they were in the way of the crash
-    for variant in variants[:max_iter]:
+    queue = list(variants[:max_iter])
+    tried_adaptive = False
+    idx_q = 0
+    while idx_q < len(queue) and idx_q < max_iter:
+        variant = queue[idx_q]
+        idx_q += 1
         for _ in range(MAX_REPLAY_DROPS + 1):
             plan = copy.deepcopy(base)
             _apply_variant(plan, expect, variant)
@@ -198,6 +253,11 @@ def search(out_dir, scene_id, run_fn, max_iter=MAX_ITER, log=print):
             best = (score, plan, result, detail)
         if ok:
             break
+        if not tried_adaptive and not detail.get("pair_collision") and idx_q < max_iter:
+            adapt = _adaptive_timing_variant(out_dir, scene_id, plan, expect)
+            if adapt is not None:
+                tried_adaptive = True
+                queue.insert(idx_q, adapt)
     status = "ready" if history and history[-1]["ok"] else "best_effort"
     final_plan = best[1] if best else base
     _dump(final_plan, plan_fn)

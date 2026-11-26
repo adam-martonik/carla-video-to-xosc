@@ -4,9 +4,15 @@ import math
 import re
 
 from agents import llm_backend, video_events
+from agents.vehicle_types import (
+    COCO_TO_VTYPE as _COCO_TO_VTYPE,
+    canonical_type,
+    merge_vehicle_type,
+    spec_for,
+)
 
 DET_PROMPT = (
-    "Locate up to 6 closest, clearly visible vehicles (car, suv, van, truck, pickup, bus, motorcycle) in this dashcam image. "
+    "Locate up to 6 closest, clearly visible vehicles (car, hatchback, suv, van, truck, pickup, bus, motorcycle) in this dashcam image. "
     "Ignore tiny distant dots on the horizon. "
     'Output ONLY a JSON list: [{"bbox_2d": [x1, y1, x2, y2], "label": "<color> <type>"}]'
 )
@@ -18,26 +24,38 @@ OBJ_RE = re.compile(
 
 CROP_TYPE_Q = (
     "What type of vehicle is shown in this cropped dashcam image?\n"
-    "A) car (sedan or hatchback)\nB) SUV or crossover\nC) pickup truck\nD) van or minivan\n"
-    "E) truck or bus\nF) motorcycle\nG) bicycle"
+    "A) car (sedan or coupe)\nB) SUV or crossover\nC) pickup truck\nD) van or minivan\n"
+    "E) large truck or semi\nF) motorcycle\nG) bicycle\nH) bus\nI) hatchback or compact car"
 )
-CROP_TYPE_KEYS = {"A": "car", "B": "suv", "C": "truck", "D": "van", "E": "truck", "F": "motorcycle", "G": "bike"}
+# Keep A..G keys backward-compatible while promoting C=pickup, H=bus, I=hatchback
+CROP_TYPE_KEYS = {
+    "A": "car", "B": "suv", "C": "pickup", "D": "van",
+    "E": "truck", "F": "motorcycle", "G": "bike", "H": "bus", "I": "hatchback",
+}
 CROP_COLOR_Q = (
     "What colour is the vehicle shown in this cropped dashcam image?\n"
-    "A) white\nB) black\nC) silver\nD) gray\nE) red\nF) blue\nG) brown\nH) green"
+    "A) white\nB) black\nC) silver\nD) gray\nE) red\nF) blue\nG) brown\nH) green\nI) yellow\nJ) orange"
 )
-CROP_COLOR_KEYS = {"A": "white", "B": "black", "C": "silver", "D": "gray", "E": "red", "F": "blue", "G": "brown", "H": "green"}
+CROP_COLOR_KEYS = {
+    "A": "white", "B": "black", "C": "silver", "D": "gray",
+    "E": "red", "F": "blue", "G": "brown", "H": "green", "I": "yellow", "J": "orange",
+}
 
 _COLORS = ("white", "black", "silver", "gray", "grey", "red", "blue", "green", "brown", "tan", "beige", "gold", "maroon", "yellow", "orange")
 _TYPES = (
-    ("motorcycle", "motorcycle"), ("motorbike", "motorcycle"),
+    ("firetruck", "firetruck"), ("fire truck", "firetruck"), ("fire engine", "firetruck"),
+    ("ambulance", "ambulance"),
+    ("police", "police"), ("cop car", "police"), ("patrol car", "police"),
+    ("motorcycle", "motorcycle"), ("motorbike", "motorcycle"), ("scooter", "motorcycle"),
     ("bicycle", "bike"), ("bike", "bike"),
-    ("minivan", "van"), ("van", "van"),
-    ("pickup", "truck"), ("truck", "truck"), ("semi", "truck"), ("lorry", "truck"), ("bus", "truck"),
+    ("school bus", "bus"), ("transit bus", "bus"), ("bus", "bus"), ("coach", "bus"),
+    ("pickup", "pickup"),
+    ("minivan", "van"), ("cargo van", "van"), ("van", "van"),
+    ("semi", "truck"), ("lorry", "truck"), ("box truck", "truck"), ("truck", "truck"),
     ("suv", "suv"), ("crossover", "suv"), ("jeep", "suv"),
-    ("sedan", "car"), ("hatchback", "car"), ("coupe", "car"), ("taxi", "car"), ("police", "car"), ("car", "car"),
+    ("hatchback", "hatchback"), ("compact", "hatchback"),
+    ("sedan", "car"), ("coupe", "car"), ("taxi", "car"), ("car", "car"),
 )
-_COCO_TO_VTYPE = {1: "bike", 2: "car", 3: "motorcycle", 5: "truck", 7: "truck"}
 
 
 def parse_vehicle_label(label):
@@ -84,7 +102,7 @@ def project_box_3d(box, w, h, vtype):
     bh = max(y2 - y1, 12.0)
     f = 0.85 * w
     yh = 0.45 * h
-    hv = 1.85 if vtype in ("suv", "van") else (2.5 if vtype == "truck" else 1.55)
+    hv = float(spec_for(vtype)["height_m"])
     zh = f * hv / bh
     zg = f * 1.35 / max(y2 - yh, 0.04 * h)
     z = max(3.0, min(70.0, 0.55 * zh + 0.45 * zg))
@@ -195,8 +213,9 @@ def classify_crop_probs(im, box):
                     "type": "choice",
                     "instructions": "What type of vehicle is shown in this cropped dashcam image?",
                     "criteria": {
-                        "A": "car (sedan or hatchback)", "B": "SUV or crossover", "C": "pickup truck",
-                        "D": "van or minivan (tall boxy rear/body)", "E": "truck or bus", "F": "motorcycle", "G": "bicycle",
+                        "A": "car (sedan or coupe)", "B": "SUV or crossover", "C": "pickup truck (open rear bed)",
+                        "D": "van or minivan (tall boxy rear/body)", "E": "large truck or semi", "F": "motorcycle",
+                        "G": "bicycle", "H": "bus (transit or school bus)", "I": "hatchback or small compact car",
                     },
                 },
                 "color": {
@@ -204,7 +223,7 @@ def classify_crop_probs(im, box):
                     "instructions": "What colour is the vehicle shown in this cropped dashcam image?",
                     "criteria": {
                         "A": "white", "B": "black", "C": "silver", "D": "gray",
-                        "E": "red", "F": "blue", "G": "brown", "H": "green",
+                        "E": "red", "F": "blue", "G": "brown", "H": "green", "I": "yellow", "J": "orange",
                     },
                 },
             }, images=[jpg], state="A zoomed crop of a single vehicle from a dashcam frame.")
@@ -214,11 +233,11 @@ def classify_crop_probs(im, box):
         except Exception:
             pass
     try:
-        pt = llm_backend.choice_probabilities(CROP_TYPE_Q, [jpg], "ABCDEFG")
+        pt = llm_backend.choice_probabilities(CROP_TYPE_Q, [jpg], "ABCDEFGHI")
     except Exception:
         pass
     try:
-        pc = llm_backend.choice_probabilities(CROP_COLOR_Q, [jpg], "ABCDEFGH")
+        pc = llm_backend.choice_probabilities(CROP_COLOR_Q, [jpg], "ABCDEFGHIJ")
     except Exception:
         pass
     return pt, pc
@@ -330,7 +349,11 @@ def _summarize_track(tid, obs):
         "max_ar": round(max_ar, 2),
         "max_box_w": round(max_bw, 1),
         "crossing_dir": c_dir,
-        "stationary": bool(len(obs) >= 2 and abs(d_x) < 1.0 and abs(d_z) < 2.5),
+        "stationary": bool(
+            len(obs) >= 2
+            and abs(d_z) < 2.5
+            and (abs(d_x) < 1.0 or (max(obs[-1]["t"] - obs[0]["t"], 1e-3) >= 1.5 and abs(d_x) < 2.2 and abs(d_z) / max(obs[-1]["t"] - obs[0]["t"], 1e-3) < 0.6))
+        ),
         "obs": obs,
     }
 
@@ -367,12 +390,47 @@ def build_tracks(frame_dets, frame_w):
     return [_summarize_track(tid, obs) for tid, obs in enumerate(tracks, start=1)]
 
 
-def tracks_from_yolo(raw_tracks, frame_w, frame_h, t_lo, t_hi):
-    """Convert YOLO26n+ByteTrack raw tracks into vehicle_tracker track dicts over [t_lo, t_hi] (zero LLM cost).
-    Filters permanent ego-hood detections and projects each box into (X_right_m, Z_ahead_m)."""
+def tracks_from_yolo(raw_tracks, frame_w, frame_h, t_lo, t_hi, cam=None, y_bottom=None, preclassified=None):
+    """Convert YOLO26+BoT-SORT raw tracks (or pre-stitched/classified road tracks) into vehicle_tracker track dicts
+    over [t_lo, t_hi]. Uses calibrated `cam` when provided, falling back to `project_box_3d` otherwise."""
     w = max(float(frame_w or 640.0), 1.0)
     h = max(float(frame_h or 360.0), 1.0)
     out = []
+    if preclassified:
+        for tr_in in preclassified:
+            vtype = canonical_type(tr_in.get("type"), "car")
+            color = tr_in.get("color")
+            obs = []
+            for f in tr_in.get("frames") or []:
+                t = float(f["t"])
+                if t < t_lo - 1e-3 or t > t_hi + 1e-3:
+                    continue
+                box = [float(v) for v in f["box"]]
+                bw, bh = box[2] - box[0], box[3] - box[1]
+                if bw < 16.0 or bh < 14.0 or bw > 0.96 * w or bh > 0.96 * h:
+                    continue
+                obs.append({
+                    "t": round(t, 3),
+                    "box": [round(v, 1) for v in box],
+                    "label": f"{color or ''} {vtype}".strip(),
+                    "type": vtype,
+                    "color": color,
+                    "X": round(float(f["X"]), 2),
+                    "Z": round(float(f["Z"]), 2),
+                    "ar": round(bw / max(bh, 1.0), 2),
+                })
+            if not obs:
+                continue
+            s_tr = _summarize_track(int(tr_in["id"]), obs)
+            s_tr["type"] = vtype
+            s_tr["color"] = color
+            if tr_in.get("type_confidence") is not None:
+                s_tr["type_confidence"] = float(tr_in["type_confidence"])
+            s_tr["classified"] = bool(tr_in.get("type_probs"))
+            out.append(s_tr)
+        return out
+
+    from agents import vehicle_tracks as _vt
     for tid, obs_raw in sorted((raw_tracks or {}).items()):
         if not obs_raw:
             continue
@@ -392,7 +450,14 @@ def tracks_from_yolo(raw_tracks, frame_w, frame_h, t_lo, t_hi):
             if bw < 16.0 or bh < 14.0 or bw > 0.96 * w or bh > 0.96 * h:
                 continue
             vtype = _COCO_TO_VTYPE.get(int(o.get("cls", 2)), "car")
-            x_m, z_m = project_box_3d(box, w, h, vtype)
+            if cam is not None:
+                gf = _vt.ground_point_with_fallback(cam, box, vtype, y_bottom=y_bottom)
+                if gf is not None:
+                    x_m, z_m = round(float(gf[0]), 2), round(float(gf[1]), 2)
+                else:
+                    x_m, z_m = project_box_3d(box, w, h, vtype)
+            else:
+                x_m, z_m = project_box_3d(box, w, h, vtype)
             obs.append({
                 "t": round(t, 3),
                 "box": [round(v, 1) for v in box],
@@ -442,9 +507,10 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
         return max(near) if near else 0.0
 
     # 1) Crash-anchored actor selection AT t_crash:
-    # Prefer genuinely crossing tracks first; on crossroads, also detect looming wide crossing cars
-    # that emerge late from behind an occlusion queue (large box filling center right at t_crash).
-    cross_cands = [tr for tr in tracks if tr["crossing_dir"] is not None and _active_near(tr, -2.2, 0.8)]
+    # Prefer genuinely crossing tracks first (ONLY on crossroads or two-way roads — a one-way divided highway
+    # has no cross-street or oncoming LTAP, so perspective aspect ratio on a curving highway must not trigger crossing).
+    allow_cross = not (road_type == "straight" and one_way)
+    cross_cands = [tr for tr in tracks if allow_cross and tr["crossing_dir"] is not None and _active_near(tr, -2.2, 0.8)]
     if not cross_cands and road_type == "crossroad":
         loom_cands = [
             tr for tr in tracks
@@ -489,6 +555,18 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
                     gap = _h_gap(o1["box"], o2["box"])
                     vov = _v_overlap(o1["box"], o2["box"])
                     z_diff = abs(o1["Z"] - o2["Z"])
+                    # Reject duplicate / nested boxes on the exact same physical vehicle
+                    # (high IoU or >=75% box containment while standing at nearly the same 3D X position;
+                    # keeps distinct adjacent colliding vehicles whose bumpers overlap at impact).
+                    ix1, iy1 = max(o1["box"][0], o2["box"][0]), max(o1["box"][1], o2["box"][1])
+                    ix2, iy2 = min(o1["box"][2], o2["box"][2]), min(o1["box"][3], o2["box"][3])
+                    inter_a = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    a1 = max((o1["box"][2] - o1["box"][0]) * (o1["box"][3] - o1["box"][1]), 1.0)
+                    a2 = max((o2["box"][2] - o2["box"][0]) * (o2["box"][3] - o2["box"][1]), 1.0)
+                    contain = inter_a / min(a1, a2)
+                    same_x = abs(float(o2["X"]) - float(o1["X"])) < 2.0
+                    if _iou(o1["box"], o2["box"]) >= 0.50 or (contain >= 0.75 and same_x):
+                        continue
                     if gap <= 0.08 * frame_w and vov > 0.0 and z_diff <= 5.0:
                         score = (gap, z_diff, o2["Z"])
                         if best_c2 is None or score < best_c2[0]:
@@ -497,11 +575,15 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
             _, c2_tr, o2_hit = best_c2
             ego_involved = False
             c2_type, c2_color = c2_tr["type"], c2_tr["color"]
-            if crop_probs_classifier is not None or crop_classifier is not None:
+            c2_conf = float(c2_tr.get("type_confidence") or 0.5)
+            need_c2_clf = not (c2_tr.get("classified") and c2_conf >= 0.65)
+            if need_c2_clf and (crop_probs_classifier is not None or crop_classifier is not None):
                 c2_obs = _select_best_crop_obs(c2_tr, tc - 0.4, tc + 1.3, frame_w, k=2)
                 rt, rc = _classify_track_multi(c2_tr, c2_obs, crop_classifier=crop_classifier,
                                                crop_probs_classifier=crop_probs_classifier)
-                c2_type = rt or c2_type
+                if rt:
+                    c2_type = merge_vehicle_type(c2_type, rt, c2_conf, 0.80)
+                    c2_conf = max(c2_conf, 0.78)
                 c2_color = rc or c2_color
             c2_x = o2_hit["X"]
             if c2_x >= 2.0:
@@ -512,7 +594,9 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
                 c2_app = "crossing_from_right" if c1_tr["crossing_dir"] == "left" else "crossing_from_left"
                 c2_spd = "slow"
             second_vehicle = {
+                "track_id": c2_tr["id"],
                 "type": c2_type,
+                "type_confidence": round(c2_conf, 3),
                 "color": c2_color,
                 "approach": c2_app,
                 "speed": c2_spd,
@@ -523,16 +607,20 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
     c1_approach_side = None
     if c1_tr is not None:
         c1_type, c1_color = c1_tr["type"], c1_tr["color"]
-        if refine_c1 and (crop_probs_classifier is not None or crop_classifier is not None):
+        c1_conf = float(c1_tr.get("type_confidence") or 0.5)
+        need_c1_clf = refine_c1 and not (c1_tr.get("classified") and c1_conf >= 0.65)
+        if need_c1_clf and (crop_probs_classifier is not None or crop_classifier is not None):
             c1_obs = _select_best_crop_obs(c1_tr, tc - 1.5, tc + 0.6, frame_w, k=2)
             rt, rc = _classify_track_multi(c1_tr, c1_obs, crop_classifier=crop_classifier,
                                            crop_probs_classifier=crop_probs_classifier)
-            c1_type = rt or c1_type
+            if rt:
+                c1_type = merge_vehicle_type(c1_type, rt, c1_conf, 0.80)
+                c1_conf = max(c1_conf, 0.78)
             c1_color = rc or c1_color
         app = None
-        if c1_tr["crossing_dir"] == "left":
+        if allow_cross and c1_tr["crossing_dir"] == "left":
             app = "crossing_from_left"
-        elif c1_tr["crossing_dir"] == "right":
+        elif allow_cross and c1_tr["crossing_dir"] == "right":
             app = "crossing_from_right"
         elif c1_tr["first_X"] <= -1.5 or (c1_tr["dX"] >= 1.2 and c1_tr["first_X"] < 0.5):
             app = "merging_from_left" if road_type == "straight" else "crossing_from_left"
@@ -543,7 +631,9 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
         elif app and "right" in app:
             c1_approach_side = "right"
         first_vehicle = {
+            "track_id": c1_tr["id"],
             "type": c1_type,
+            "type_confidence": round(c1_conf, 3),
             "color": c1_color,
             "approach": app,
             "speed": "slow",
@@ -655,8 +745,11 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
                          "behavior": "stopped" if stopped else "driving",
                          "speed_kmh": 0.0 if stopped else 40.0}
         if actor is not None:
+            actor["track_id"] = tr["id"]
             actor["type"] = tr["type"]
             actor["color"] = tr["color"]
+            if tr.get("type_confidence") is not None:
+                actor["type_confidence"] = round(float(tr["type_confidence"]), 3)
             if is_occ:
                 actor["occluder"] = True
             # Occluders always sort first (0 < 1) so tight sightline queues are preserved
@@ -692,17 +785,22 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
 
 
 def analyze_from_yolo(video, raw_tracks, frame_w, frame_h, t_crash, duration, roads=None,
-                      ego_motion=None, edges=None, yellow_left=0.0, ego_speed_kmh=50.0, yellow_px=None):
-    """Fast grounded 3D vehicle analysis backed by pre-computed YOLO26n+ByteTrack tracks + 1-2 targeted crop calls."""
+                      ego_motion=None, edges=None, yellow_left=0.0, ego_speed_kmh=50.0, yellow_px=None,
+                      cam=None, y_bottom=None, preclassified=None, crops_map=None):
+    """Fast grounded 3D vehicle analysis backed by YOLO26+BoT-SORT tracks (or pre-classified road tracks)."""
     if t_crash is None:
         return None
     tc = float(t_crash)
     dur = float(duration)
     t_lo = max(0.0, tc - 4.5)
     t_hi = min(max(dur - 0.05, 0.3), tc + 1.4)
-    tracks = tracks_from_yolo(raw_tracks, frame_w, frame_h, t_lo, t_hi)
+    tracks = tracks_from_yolo(
+        raw_tracks, frame_w, frame_h, t_lo, t_hi,
+        cam=cam, y_bottom=y_bottom, preclassified=preclassified,
+    )
 
     img_cache = {}
+    crops_map = crops_map or {}
 
     def _get_crop_img(obs):
         import cv2
@@ -723,6 +821,18 @@ def analyze_from_yolo(video, raw_tracks, frame_w, frame_h, t_crash, duration, ro
         return img_cache.get(t_obs)
 
     def _crop_probs_clf(tr, obs):
+        # Reuse pre-captured full-res JPEG crop when cached near obs['t'] (zero extra video seek)
+        cached = crops_map.get(int(tr["id"])) or []
+        best_c = min(cached, key=lambda c: abs(float(c["t"]) - float(obs["t"])), default=None)
+        if best_c is not None and abs(float(best_c["t"]) - float(obs["t"])) <= 0.35 and best_c.get("jpg"):
+            from agents import vehicle_classifier
+            rich = vehicle_classifier.classify_crop_rich(best_c["jpg"])
+            if rich:
+                inv_t = {v: k for k, v in CROP_TYPE_KEYS.items()}
+                inv_c = {v: k for k, v in CROP_COLOR_KEYS.items()}
+                pt = {inv_t[k]: v for k, v in (rich.get("vtype") or {}).items() if k in inv_t}
+                pc = {inv_c[k]: v for k, v in (rich.get("color") or {}).items() if k in inv_c}
+                return pt or None, pc or None
         return classify_crop_probs(_get_crop_img(obs), obs["box"])
 
     return analyze_tracks(
@@ -733,16 +843,18 @@ def analyze_from_yolo(video, raw_tracks, frame_w, frame_h, t_crash, duration, ro
 
 
 def analyze_video(video, t_crash, duration, roads=None, ego_motion=None, edges=None,
-                  yellow_left=0.0, ego_speed_kmh=50.0, raw_tracks=None, frame_hw=None, yellow_px=None):
+                  yellow_left=0.0, ego_speed_kmh=50.0, raw_tracks=None, frame_hw=None, yellow_px=None,
+                  cam=None, y_bottom=None, preclassified=None, crops_map=None):
     """Run grounded multi-frame 3D vehicle detection and fusion over the crash approach window.
     Uses fast YOLO tracks when provided (or available), falling back to VLM frame detection."""
     if t_crash is None:
         return None
-    if raw_tracks is not None and frame_hw is not None:
+    if (raw_tracks is not None or preclassified) and frame_hw is not None:
         return analyze_from_yolo(
             video, raw_tracks, frame_hw[1], frame_hw[0], t_crash, duration,
             roads=roads, ego_motion=ego_motion, edges=edges,
             yellow_left=yellow_left, ego_speed_kmh=ego_speed_kmh, yellow_px=yellow_px,
+            cam=cam, y_bottom=y_bottom, preclassified=preclassified, crops_map=crops_map,
         )
     tc = float(t_crash)
     dur = float(duration)

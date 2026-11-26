@@ -20,18 +20,9 @@ import xml.dom.minidom as minidom
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-EGO_NAME = "hero"
+from agents.vehicle_types import XOSC_SPECS as SPECS
 
-# length, width, height, wheelbase, track width, wheel diameter, mass, max steering (rad), OpenSCENARIO category
-SPECS = {
-    "car":        {"length": 4.7, "width": 1.9, "height": 1.5, "wheelbase": 2.8, "track": 1.6, "wheel": 0.66, "mass": 1500.0, "steer": 0.55, "category": "car"},
-    "suv":        {"length": 4.9, "width": 2.0, "height": 1.8, "wheelbase": 2.9, "track": 1.7, "wheel": 0.76, "mass": 2100.0, "steer": 0.55, "category": "car"},
-    "van":        {"length": 5.4, "width": 2.0, "height": 2.2, "wheelbase": 3.4, "track": 1.7, "wheel": 0.70, "mass": 2400.0, "steer": 0.50, "category": "van"},
-    "truck":      {"length": 7.5, "width": 2.5, "height": 3.2, "wheelbase": 4.5, "track": 1.9, "wheel": 1.00, "mass": 8000.0, "steer": 0.45, "category": "truck"},
-    "motorcycle": {"length": 2.1, "width": 0.8, "height": 1.4, "wheelbase": 1.4, "track": 0.2, "wheel": 0.62, "mass": 250.0, "steer": 0.60, "category": "motorbike"},
-    "bike":       {"length": 1.8, "width": 0.6, "height": 1.3, "wheelbase": 1.0, "track": 0.2, "wheel": 0.68, "mass": 15.0, "steer": 0.60, "category": "bicycle"},
-    "pedestrian": {"length": 0.6, "width": 0.6, "height": 1.75, "wheelbase": 0.0, "track": 0.0, "wheel": 0.0, "mass": 75.0, "steer": 0.0, "category": "pedestrian"},
-}
+EGO_NAME = "hero"
 
 
 def spec_for(vtype):
