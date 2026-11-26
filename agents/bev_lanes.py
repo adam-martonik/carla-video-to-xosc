@@ -30,7 +30,7 @@ MIN_SEEN = 25               # grid hits a cross-road cell needs in a slice to co
 LINE_P = 0.12               # line probability of a peak
 ROAD_P = 0.45               # road probability of a cell that is road
 SHOULDER_LANES = 1.2         # surface beyond the outermost line counts as a lane only from this many lane widths on
-FRAME_STEP_S = 0.2
+FRAME_STEP_S = 0.25
 
 
 class LaneGrid:

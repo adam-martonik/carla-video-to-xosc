@@ -713,6 +713,25 @@ class TestCarlaEnvAndRunnerIntegration(unittest.TestCase):
             else:
                 sys.modules["carla"] = saved_carla
 
+    def test_resolve_dashcam_actors_crossroad_path_actor_no_typeerror(self):
+        """Regression test: crossroad actors using 'path' (not polyline/intercept) must compare with consistent
+        tuple types against ego in resolve_dashcam_actors."""
+        plan = {
+            "ego": "v1",
+            "idmap": {"c1": "v2"},
+            "expect": {"type": "collision", "actors": ["v1", "v2"]},
+            "agents": {
+                "v1": {"mode": "drive", "speed_kmh": 40.0, "path": [[105.25, 190.0]]},
+                "v2": {"mode": "drive", "speed_kmh": 20.0, "path": [[190.0, 94.75]]},
+            },
+        }
+        actors = {
+            "v1": NS(type_id="vehicle.dodge.charger", is_alive=True),
+            "v2": NS(type_id="vehicle.nissan.patrol", is_alive=True),
+        }
+        self.assertEqual(motion_runner.resolve_dashcam_actors(plan, actors, mode="colliders"), ["v1", "v2"])
+        self.assertEqual(motion_runner.resolve_dashcam_actors(plan, actors, mode="primary"), ["v1"])
+
 
 if __name__ == "__main__":
     unittest.main()

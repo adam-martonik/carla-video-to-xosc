@@ -161,6 +161,45 @@ class TestVehicleTracker(unittest.TestCase):
         )
         self.assertEqual(len([a for a in res_cross["background_actors"] if a["relation"] == "oncoming"]), 1)
 
+    def test_detect_with_image_unconditionally_scales_0_1000_boxes_and_uses_thinking(self):
+        from unittest import mock
+        import cv2
+        import numpy as np
+
+        im = np.full((504, 896, 3), 120, dtype=np.uint8)
+        jpg = cv2.imencode(".jpg", im)[1].tobytes()
+        seen = {}
+
+        def fake_grab(video, times, width=640, **kw):
+            seen["width"] = width
+            return [jpg]
+
+        def fake_chat(prompt, images=None, **kw):
+            seen["think"] = kw.get("think")
+            seen["max_tokens"] = kw.get("max_tokens")
+            # Normalized [0, 1000] coordinates whose max (500) is WELL BELOW max(w, h)*1.15 (1030):
+            # the legacy threshold heuristic failed to scale these; Qwen3-VL / Qwen3.5 requires unconditional /1000 scaling.
+            return '[{"bbox_2d": [100, 300, 400, 500], "label": "white suv"}, {"label": "red car", "bbox_2d": [600, 400, 900, 700]}]'
+
+        with mock.patch.object(vehicle_tracker.video_events, "grab_frames", fake_grab), \
+                mock.patch.object(vehicle_tracker.video_events, "active_row_bounds", return_value=(0, 504)), \
+                mock.patch.object(vehicle_tracker.llm_backend, "chat", fake_chat):
+            dets, (w, h), _ = vehicle_tracker._detect_with_image("v.mp4", 2.0)
+
+        self.assertEqual((w, h), (896, 504))
+        self.assertEqual(seen["width"], 896)
+        self.assertIs(seen["think"], False)
+        self.assertGreaterEqual(seen["max_tokens"], 300)
+        self.assertEqual(len(dets), 2)
+        # [100, 300, 400, 500] scaled by (896/1000, 504/1000) -> [89.6, 151.2, 358.4, 252.0]
+        self.assertEqual(dets[0]["box"], [89.6, 151.2, 358.4, 252.0])
+        self.assertEqual(dets[0]["type"], "suv")
+        self.assertEqual(dets[0]["color"], "white")
+        # [600, 400, 900, 700] scaled by (896/1000, 504/1000) -> [537.6, 201.6, 806.4, 352.8]
+        self.assertEqual(dets[1]["box"], [537.6, 201.6, 806.4, 352.8])
+        self.assertEqual(dets[1]["type"], "car")
+        self.assertEqual(dets[1]["color"], "red")
+
 
 if __name__ == "__main__":
     unittest.main()

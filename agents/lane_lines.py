@@ -54,18 +54,25 @@ def _video_crop(path):
         return None
 
 
+_ROAD_BOTTOM_CACHE = {}
+
+
 def road_bottom(path, n=12):
     """Row (at WIDTH) where the road area ends (the hood begins), and the frame height.
     The painted lines that point at the vanishing point stop at the hood edge, so the bottom is the typical lowest point of
     those lines (hood reflections and overlays do not point at the vanishing point). When TwinLiteNet is available, also check
     where its drivable-area mask ends in the centre of the frame (lane lines can leave the sides above the hood)."""
+    mtime = os.path.getmtime(path) if os.path.exists(path) else None
+    has_model = _model() is not None
+    cache_key = (path, mtime, int(n), has_model)
+    if cache_key in _ROAD_BOTTOM_CACHE:
+        return _ROAD_BOTTOM_CACHE[cache_key]
     crop = _video_crop(path)
     cap = cv2.VideoCapture(path)
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         dur = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1) / fps
         lows, da_lows, h = [], [], None
-        has_model = _model() is not None
         for i in range(n):
             f = _read(cap, fps, dur * (i + 0.5) / n, crop=crop)
             if f is None:
@@ -91,13 +98,17 @@ def road_bottom(path, n=12):
             return None, None
         hough_y = int(np.median(lows) - 0.01 * h) if lows else int(0.62 * h)
         da_y = (int(np.median(da_lows)) - 2) if da_lows else None
-        return (max(v for v in (hough_y, da_y) if v is not None), h)
+        res = (max(v for v in (hough_y, da_y) if v is not None), h)
+        _ROAD_BOTTOM_CACHE[cache_key] = res
+        return res
     finally:
         cap.release()
 
 
 MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "twinlitenet")
 _MODEL = {}
+_MASK_CACHE = {}
+_MASK_CACHE_MAX = 160
 
 
 def _model():
@@ -127,9 +138,10 @@ def model_masks(bgr):
     if net is None:
         return None
     import torch
-    sig = (bgr.shape, hash(bgr[::32, ::32].tobytes()))
-    if _MODEL.get("arr") is bgr and _MODEL.get("sig") == sig:
-        return _MODEL["masks"]
+    sig = (id(net), bgr.shape, hash(bgr[::16, ::16].tobytes()))
+    cached = _MASK_CACHE.get(sig)
+    if cached is not None:
+        return cached
     h, w = bgr.shape[:2]
     img = cv2.resize(bgr, (640, 360))
     x = torch.from_numpy(np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1))).float().unsqueeze(0) / 255.0
@@ -137,6 +149,9 @@ def model_masks(bgr):
         da, ll = net(x)
     da = cv2.resize(da.argmax(1)[0].numpy().astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
     ll = cv2.resize(ll.argmax(1)[0].numpy().astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
+    if len(_MASK_CACHE) >= _MASK_CACHE_MAX:
+        _MASK_CACHE.pop(next(iter(_MASK_CACHE)))
+    _MASK_CACHE[sig] = (ll, da)
     _MODEL["arr"], _MODEL["sig"], _MODEL["masks"] = bgr, sig, (ll, da)
     return ll, da
 
@@ -456,9 +471,10 @@ def apply_vehicle_evidence(rows, evidence, span=0.75):
     return rows
 
 
-def lane_timeline(path, t0, t1, step=0.5, window=1.0, fps_window=8.0):
+def lane_timeline(path, t0, t1, step=0.5, window=1.0, fps_window=4.0):
     """[{"t", "probs", "road_lanes", "lanes_left", "lanes_right", ...}] every `step` seconds in [t0, t1]; each window pools the
-    frames of `window` seconds centred on t. [] when the video cannot be read."""
+    frames of `window` seconds centred on t. Decodes & runs TwinLiteNet once per unique grid timestamp so overlapping windows
+    and downstream BEV accumulation reuse cached masks. [] when the video cannot be read."""
     crop = _video_crop(path)
     y_b, h = road_bottom(path)
     if y_b is None:
@@ -467,12 +483,29 @@ def lane_timeline(path, t0, t1, step=0.5, window=1.0, fps_window=8.0):
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         dur = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1) / fps
+        dt = 1.0 / max(float(fps_window), 1.0)
+        t_start = max(float(t0) - 0.5 * window, 0.0)
+        t_end = min(float(t1) + 0.5 * window, max(dur - 0.05, 0.0))
+        # Snap sample grid to multiples of dt so overlapping windows (and bev_lanes at 0.25 s) hit the exact same frames
+        grid_t = []
+        k_i = int(math.floor(t_start / dt))
+        while k_i * dt <= t_end + 1e-6:
+            tg = min(max(round(k_i * dt, 3), 0.0), max(dur - 0.05, 0.0))
+            if not grid_t or tg > grid_t[-1] + 1e-4:
+                grid_t.append(tg)
+            k_i += 1
+        frame_pool = []
+        for tg in grid_t:
+            f = _read(cap, fps, tg, crop=crop)
+            if f is not None:
+                frame_pool.append((tg, f))
         out = []
         t = float(t0)
-        n = max(int(window * fps_window), 1)
+        half = 0.5 * window + 1e-4
         while t <= float(t1) + 1e-6:
-            ts = [min(max(t - 0.5 * window + window * (i + 0.5) / n, 0.0), dur - 0.05) for i in range(n)]
-            frames = [f for f in (_read(cap, fps, x, crop=crop) for x in ts) if f is not None]
+            frames = [f for tg, f in frame_pool if abs(tg - t) <= half]
+            if not frames and frame_pool:
+                frames = [min(frame_pool, key=lambda kv: abs(kv[0] - t))[1]]
             r = analyse_window(frames, y_b) or {"lanes": None}
             r.pop("peaks", None)
             r["t"] = round(t, 2)

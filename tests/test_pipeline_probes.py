@@ -80,19 +80,29 @@ class TestProbes(unittest.TestCase):
             self.assertIsNone(road_probes.curve_direction("v.mp4", 24.0))
 
     def test_road_edges_barrier_on_the_right_and_two_way(self):
-        def choice(prompt, images, letters):
+        seen_think = []
+
+        def choice(prompt, images, letters, **kw):
+            seen_think.append(kw.get("think"))
             if "RIGHT edge" in prompt:
                 return {"A": 0.9, "B": 0.05, "C": 0.05}
             return {"A": 0.0, "B": 0.1, "C": 0.9, "D": 0.0}
-        with mock.patch.object(road_probes.llm_backend, "choice_probabilities", lambda p, i, l: choice(p, i, l)), \
-                mock.patch.object(road_probes.llm_backend, "yes_probability", lambda p, i: 0.9):
+
+        def yes(prompt, images, **kw):
+            seen_think.append(kw.get("think"))
+            return 0.9
+
+        with mock.patch.object(road_probes.llm_backend, "choice_probabilities", choice), \
+                mock.patch.object(road_probes.llm_backend, "yes_probability", yes):
             e = road_probes.road_edges("v.mp4", 24.0)
         self.assertEqual(e["edge_right"], "barrier")
         self.assertIs(e["one_way"], False)
+        self.assertTrue(seen_think and all(t is False for t in seen_think))
+        self.assertEqual(len(seen_think), 18)  # n=6 frames * 3 questions
 
     def test_road_edges_no_oncoming_traffic_means_one_way(self):
-        with mock.patch.object(road_probes.llm_backend, "choice_probabilities", lambda p, i, l: {k: 1.0 / len(l) for k in l}), \
-                mock.patch.object(road_probes.llm_backend, "yes_probability", lambda p, i: 0.05):
+        with mock.patch.object(road_probes.llm_backend, "choice_probabilities", lambda p, i, l, **kw: {k: 1.0 / len(l) for k in l}), \
+                mock.patch.object(road_probes.llm_backend, "yes_probability", lambda p, i, **kw: 0.05):
             e = road_probes.road_edges("v.mp4", 24.0)
         self.assertIs(e["one_way"], True)
 
@@ -191,9 +201,14 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertTrue(all(x <= 8.5 for x in grabbed))
 
     def test_analyse_crash_window_weights_center_frames_higher(self):
-        def fake_choice(prompt, images, letters):
+        seen_think = []
+
+        def fake_choice(prompt, images, letters, **kw):
+            seen_think.append(kw.get("think"))
             if letters == "ABC":
                 return {"A": 0.1, "B": 0.8, "C": 0.1}
+            if letters == "ABCDEF":
+                return {k: (1.0 if k == "A" else 0.0) for k in letters}
             return getattr(fake_choice, "seq").pop(0)
 
         # 4 frames with fps=3.0, span=1.2 -> [5.3, 5.68, 6.07, 6.45]; last 2 near t_peak outweigh first 2
@@ -216,6 +231,7 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(crash["first_vehicle"]["approach"], "merging_from_left")
         self.assertEqual(crash["first_vehicle"]["type"], "car")
         self.assertEqual(crash["first_vehicle"]["color"], "white")
+        self.assertTrue(seen_think and all(not t for t in seen_think))
 
     def test_video_events_grab_frames_caches_and_crops_bottom(self):
         import cv2
@@ -278,7 +294,7 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertGreater(l2r, 1.5 * r2l)
 
     def test_analyse_crash_window_uses_lateral_flow_to_override_right_bias(self):
-        def right_biased(prompt, images, letters):
+        def right_biased(prompt, images, letters, **kw):
             if "Where" in prompt or "where" in prompt:
                 return {"A": 0.1, "B": 0.35, "C": 0.45, "D": 0.05, "E": 0.05}
             return {k: (1.0 if k == "B" else 0.0) for k in letters}
@@ -308,7 +324,7 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(s2["traffic"]["rel_speed_kmh"], -15.0)
 
     def test_analyse_crash_window_resolves_split_lateral_vs_from_behind(self):
-        def split_votes(prompt, images, letters):
+        def split_votes(prompt, images, letters, **kw):
             if "Where" in prompt or "where" in prompt:
                 return {"A": 0.20, "B": 0.26, "C": 0.22, "D": 0.05, "E": 0.27}
             return {k: (1.0 if k == "B" else 0.0) for k in letters}
@@ -339,7 +355,7 @@ class TestPipelineHelpers(unittest.TestCase):
     def test_analyse_crash_window_maneuver_probe_detects_straight_road_crossing_and_color(self):
         calls = {"n": 0}
 
-        def crossing_votes(prompt, images, letters):
+        def crossing_votes(prompt, images, letters, **kw):
             if letters == "ABC":
                 idx = calls["n"]
                 calls["n"] += 1
@@ -512,6 +528,163 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertEqual(road_probes.estimate_environment("v.mp4", 10.0), {"time_of_day": "day", "weather": "cloudy"})
         with mock.patch.object(road_probes.video_events, "grab_frames", return_value=encode(night)):
             self.assertEqual(road_probes.estimate_environment("v.mp4", 10.0), {"time_of_day": "night", "weather": "clear"})
+
+    def test_llm_backend_selective_thinking_payloads_and_parsers(self):
+        from agents import llm_backend
+
+        posted = []
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_post(url, json=None, timeout=None):
+            posted.append(json)
+            if json.get("logprobs"):
+                tok = "B" if "Answer with the letter only" in json["messages"][0]["content"][-1]["text"] else "YES"
+                return _Resp({"choices": [{"logprobs": {"content": [{"top_logprobs": [{"token": tok, "logprob": 0.0}]}]}}]})
+            txt = json["messages"][0]["content"][-1]["text"]
+            if "Answer with the letter only" in txt:
+                return _Resp({"choices": [{"message": {"content": "A white sedan enters from left. Answer: C"}}]})
+            if "YES or NO" in txt:
+                return _Resp({"choices": [{"message": {"content": "<think>checking</think>\nYES"}}]})
+            return _Resp({"choices": [{"message": {"content": '<think>reasoning</think>\n{"ok": true}'}}]})
+
+        with mock.patch.object(llm_backend, "ensure_server", return_value=True), \
+                mock.patch.object(llm_backend.requests, "post", side_effect=fake_post):
+            # think=False chat keeps small max_tokens and disables thinking
+            out0 = llm_backend.chat("hi", json_mode=False, max_tokens=120, think=False)
+            self.assertEqual(out0, '{"ok": true}')
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertEqual(posted[-1]["max_tokens"], 120)
+
+            # think=True chat raises max_tokens and enables thinking
+            out1 = llm_backend.chat("hi", json_mode=True, max_tokens=200, think=True)
+            self.assertEqual(out1, '{"ok": true}')
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertGreaterEqual(posted[-1]["max_tokens"], 1024)
+
+            # yes_probability think=False uses logprobs + max_tokens=1
+            p_fast = llm_backend.yes_probability("crash? Answer YES or NO.", [b"img"], think=False)
+            self.assertAlmostEqual(p_fast, 1.0)
+            self.assertTrue(posted[-1]["logprobs"])
+            self.assertEqual(posted[-1]["max_tokens"], 1)
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": False})
+
+            # yes_probability think=True uses content parsing + high max_tokens (no logprobs)
+            p_think = llm_backend.yes_probability("crash? Answer YES or NO.", [b"img"], think=True)
+            self.assertAlmostEqual(p_think, 1.0)
+            self.assertNotIn("logprobs", posted[-1])
+            self.assertGreaterEqual(posted[-1]["max_tokens"], 1024)
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": True})
+
+            # choice_probabilities think=False uses logprobs
+            c_fast = llm_backend.choice_probabilities("Q?", [b"img"], "ABCD", think=False)
+            self.assertAlmostEqual(c_fast["B"], 1.0)
+            self.assertTrue(posted[-1]["logprobs"])
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": False})
+
+            # choice_probabilities think=True parses final letter from content without false match on leading "A white..."
+            c_think = llm_backend.choice_probabilities("Q?", [b"img"], "ABCD", think=True)
+            self.assertEqual(c_think, {"A": 0.0, "B": 0.0, "C": 1.0, "D": 0.0})
+            self.assertNotIn("logprobs", posted[-1])
+            self.assertGreaterEqual(posted[-1]["max_tokens"], 1024)
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": True})
+
+            # ask_json forwards think=True and parses JSON cleanly
+            obj, err = llm_backend.ask_json("produce json", think=True, max_tokens=900)
+            self.assertIsNone(err)
+            self.assertEqual(obj, {"ok": True})
+            self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": True})
+
+    def test_llm_backend_choice_and_yes_parsers_edge_cases(self):
+        from agents import llm_backend
+        self.assertEqual(llm_backend._parse_yes_no("NO."), 0.0)
+        self.assertEqual(llm_backend._parse_yes_no("YES. There is no barrier on the right."), 1.0)
+        self.assertEqual(llm_backend._parse_yes_no("Looking closely, the answer is NO"), 0.0)
+        self.assertEqual(llm_backend._parse_yes_no("Based on the crossing vehicle, Answer: YES."), 1.0)
+        self.assertEqual(llm_backend._parse_choice_letter("B)", "ABC"), {"A": 0.0, "B": 1.0, "C": 0.0})
+        self.assertEqual(llm_backend._parse_choice_letter("**A**", "ABC"), {"A": 1.0, "B": 0.0, "C": 0.0})
+        self.assertEqual(llm_backend._parse_choice_letter("A SUV enters from the right, so B.", "ABC"), {"A": 0.0, "B": 1.0, "C": 0.0})
+        self.assertEqual(llm_backend._parse_choice_letter("unclear", "ABCD"), {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.25})
+
+    def test_llm_backend_ensure_server_flags(self):
+        from agents import llm_backend
+        captured = {}
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        def fake_popen(cmd, **kw):
+            captured["cmd"] = list(cmd)
+            return _FakeProc()
+
+        up_seq = iter([False, True])
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(llm_backend, "DIR", tmp), \
+                    mock.patch.object(llm_backend, "_up", side_effect=lambda: next(up_seq)), \
+                    mock.patch.object(llm_backend, "_detect_running_mode", return_value="chat"), \
+                    mock.patch.object(llm_backend.os.path, "exists", return_value=True), \
+                    mock.patch.object(llm_backend.subprocess, "Popen", side_effect=fake_popen):
+                ok = llm_backend.ensure_server(timeout=5, mode="chat")
+        self.assertTrue(ok)
+        cmd = captured["cmd"]
+        self.assertIn("--jinja", cmd)
+        self.assertEqual(cmd[cmd.index("--reasoning-format") + 1], "auto")
+        self.assertEqual(cmd[cmd.index("-c") + 1], str(llm_backend.CTX))
+        self.assertEqual(llm_backend.CTX, 8192)
+        self.assertEqual(cmd[cmd.index("--reasoning-budget") + 1], "512")
+        self.assertEqual(cmd[cmd.index("-fa") + 1], "on")
+        self.assertIn("Qwen3.5-9B", cmd[cmd.index("-m") + 1])
+        self.assertIn("mmproj-Qwen3.5-9B-F16", cmd[cmd.index("--mmproj") + 1])
+
+    def test_default_fps_and_caption_timeline_resolution(self):
+        self.assertEqual(local_pipeline.default_fps(8.0), 4.0)
+        self.assertEqual(local_pipeline.default_fps(10.0), 3.0)
+        self.assertEqual(local_pipeline.default_fps(24.0), 3.0)
+        seen = {}
+
+        def fake_grab(video, times, width=640, **kw):
+            seen["width"] = width
+            return [b"jpg"]
+
+        def fake_chat(prompt, images=None, **kw):
+            seen["think"] = kw.get("think")
+            return "SPEED=45MPH Two lanes ahead."
+
+        with mock.patch("agents.video_events.grab_frames", fake_grab), \
+                mock.patch("agents.llm_backend.chat", fake_chat):
+            caps = local_pipeline.caption_timeline("v.mp4", 2.0, 2.0)
+        self.assertEqual(len(caps), 4)
+        self.assertEqual(seen["width"], 896)
+        self.assertIs(seen["think"], False)
+
+    def test_branch_and_fork_probes_use_thinking(self):
+        seen_yes, seen_choice = [], []
+
+        def fake_yes(prompt, images, **kw):
+            seen_yes.append(kw.get("think"))
+            return 1.0
+
+        def fake_choice(prompt, images, letters, **kw):
+            seen_choice.append(kw.get("think"))
+            return {"A": 1.0, "B": 0.0, "C": 0.0}
+
+        with mock.patch.object(road_probes.video_events, "grab_frames", frames), \
+                mock.patch.object(road_probes.llm_backend, "yes_probability", fake_yes), \
+                mock.patch.object(road_probes.llm_backend, "choice_probabilities", fake_choice):
+            ps, pr = road_probes.branch_evidence("v.mp4", 5.0, "left", 15.0)
+            fs = road_probes.fork_side("v.mp4", 5.0, 15.0)
+        self.assertEqual((ps, pr), (1.0, 1.0))
+        self.assertEqual(fs, {"left": 1.0, "right": 0.0, "none": 0.0})
+        self.assertTrue(seen_yes and all(not t for t in seen_yes))
+        self.assertTrue(seen_choice and all(not t for t in seen_choice))
 
 
 if __name__ == "__main__":

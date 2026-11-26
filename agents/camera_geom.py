@@ -96,9 +96,13 @@ def calibrate(lane_rows, frame_hw, hfov_deg=None):
     h, w = frame_hw
     vps = [r["vp"] for r in lane_rows if r.get("vp")]
     ratios = [r["ratio"] for r in lane_rows if r.get("ratio")]
+    # Prefer plausible single-lane width ratios (2.0..3.85, i.e. camera height 0.91..1.75 m) when enough exist,
+    # avoiding 2-lane-merged detections (ratio ~4.5-5.5) that crush H toward 0.9 m and distort elevation ratios.
+    plausible = [r for r in ratios if 2.0 <= r <= 3.85]
+    use_ratios = plausible if len(plausible) >= 3 else ratios
     vx = float(np.median([p[0] for p in vps])) if vps else 0.5 * w
     vy = float(np.median([p[1] for p in vps])) if vps else 0.42 * h
-    H = height_from_ratio(float(np.median(ratios)) if ratios else None)
+    H = height_from_ratio(float(np.median(use_ratios)) if use_ratios else None)
     hfov = hfov_deg or DEFAULT_HFOV_DEG
     f = default_focal(w, hfov)
     cam = Camera(w, h, f, vx, vy, H)
@@ -235,8 +239,12 @@ def focal_from_dashes(path, cam, times, speed_fn, y_bottom, vx_at=None):
                 if pa.std() < 0.35 * pa.mean():
                     continue                                     # a solid line: no dash pattern to follow
                 k, r = dash_shift(pa, pb, int(4.0 / DASH_RES))
-                if r >= DASH_MIN_CORR and k > 0:
-                    ests.append(cam.f * V * (n / fps) / (k * DASH_RES))
+                # Reject tiny/static shift matches (k < 3 -> <15 cm in 0.1 s, typically car edges/reflections that
+                # produce f ~ 10,000+ px) and per-match focal outliers outside plausible dashcam FOV before median.
+                if r >= DASH_MIN_CORR and k >= 3:
+                    f_i = cam.f * V * (n / fps) / (k * DASH_RES)
+                    if 0.35 * cam.w <= f_i <= 1.05 * cam.w:
+                        ests.append(f_i)
     finally:
         cap.release()
     if len(ests) < 20:

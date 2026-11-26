@@ -1128,6 +1128,12 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
         and ev_actor["relation"] in ("cross_left", "cross_right")
         and ev2["relation"] in ("behind", "beside")
     )
+    straight_tp_ltap = (
+        straight_tp_cross
+        and not spec["road"].get("one_way", False)
+        and ev_actor["relation"] == "cross_left"
+        and ev_actor.get("behavior") == "turning_left"
+    )
     crossroad_tp_straight = (
         third_party
         and spec["road"]["type"] == "crossroad"
@@ -1145,8 +1151,11 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
     if spec.get("ego_s_start") is not None:
         s_ego0_est = float(spec["ego_s_start"])
     elif straight_tp_cross:
-        if agg_dt is not None or abs(t_shift) > 1e-6:
-            v_c2_est = max(ev2["speed_kmh"] / 3.6, 1.0)
+        v_c2_est = max(ev2["speed_kmh"] / 3.6, 1.0)
+        if straight_tp_ltap:
+            t_c2_need = 4.6 + max(t_shift, 0.0) + max(-(agg_dt or 0.0), 0.0)
+            s_ego0_est = max(65.0, round(v_c2_est * t_c2_need + 10.0, 1))
+        elif agg_dt is not None or abs(t_shift) > 1e-6:
             t_c2_need = 3.2 + max(t_shift, 0.0) + max(-(agg_dt or 0.0), 0.0)
             s_ego0_est = max(65.0, round(v_c2_est * t_c2_need + 10.0, 1))
         else:
@@ -1295,12 +1304,56 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
     tp_t_cross = None
     tp_t_c2 = None
     tp_c1_delay = 0.0
+    tp_ltap_sd = None
+    tp_ltap_prof = None
     if straight_tp_cross:
         d_left_tp = (0.0 if road.one_way else road.Lw * W) + shoulder_m - 1.5
         d_right_tp = road.right_edge_d(tp_cross_s) - (shoulder_m - 1.5)
         d_start_tp = d_left_tp if ev_actor["relation"] == "cross_left" else d_right_tp
         d_conf_tp = lane_offset(road.L, tp_k2)
-        tp_t_cross = abs(d_start_tp - d_conf_tp) / max(ev_actor["speed_kmh"] / 3.6, 1.0)
+        if straight_tp_ltap:
+            # Oncoming Left-Turn Across Path (LTAP): start driving normally in the inner oncoming lane
+            # (d = +0.5*W, westbound) for 12 m, then execute a smooth 90-degree cubic-Bezier left turn
+            # across both eastbound lanes through (tp_cross_s, d_conf_tp) and onto the right shoulder.
+            d_opp = 0.5 * W
+            r_turn = 10.0
+            l_straight = 12.0
+            s_turn = tp_cross_s + r_turn
+            s_start_ltap = s_turn + l_straight
+            # Segment 1: straight oncoming approach
+            seg1 = [(s_start_ltap - 2.0 * j, d_opp) for j in range(int(l_straight / 2.0))]
+            # Segment 2: smooth cubic Bezier from (s_turn, d_opp) heading (-1,0) to (tp_cross_s, d_conf_tp) heading (0,-1)
+            p0 = (s_turn, d_opp)
+            p1 = (tp_cross_s + 3.5, d_opp)
+            p2 = (tp_cross_s, d_opp - 0.35 * (d_opp - d_conf_tp))
+            p3 = (tp_cross_s, d_conf_tp)
+            n_arc = 10
+            seg2 = []
+            for j in range(n_arc + 1):
+                u = j / n_arc
+                um = 1.0 - u
+                sb = um**3 * p0[0] + 3 * um**2 * u * p1[0] + 3 * um * u**2 * p2[0] + u**3 * p3[0]
+                db = um**3 * p0[1] + 3 * um**2 * u * p1[1] + 3 * um * u**2 * p2[1] + u**3 * p3[1]
+                seg2.append((sb, db))
+            # Segment 3: continue cleanly past the conflict point onto the right shoulder
+            n_exit = max(int(abs(d_right_tp - d_conf_tp) / 2.0), 3)
+            seg3 = [(tp_cross_s, d_conf_tp + (d_right_tp - d_conf_tp) * j / n_exit) for j in range(1, n_exit + 1)]
+            tp_ltap_sd = seg1 + seg2 + seg3
+            v_turn = max(ev_actor["speed_kmh"] / 3.6, 4.5)
+            v_app = max(v_turn * 1.45, 30.0 / 3.6)
+            arc_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(seg2, seg2[1:]))
+            t_seg1 = l_straight / v_app
+            v_arc_avg = 0.5 * (v_app + v_turn)
+            t_seg2 = arc_len / max(v_arc_avg, 2.0)
+            tp_t_cross = t_seg1 + t_seg2
+            tp_ltap_prof = [
+                [0.0, round(v_app * 3.6, 1)],
+                [round(max(t_seg1 - 0.2, 0.2), 2), round(v_app * 3.6, 1)],
+                [round(t_seg1 + 0.55 * t_seg2, 2), round(v_turn * 3.6, 1)],
+                [round(tp_t_cross + 3.0, 2), round(v_turn * 3.6, 1)],
+            ]
+        else:
+            tp_t_cross = abs(d_start_tp - d_conf_tp) / max(ev_actor["speed_kmh"] / 3.6, 1.0)
         if agg_dt is None and abs(t_shift) < 1e-6:
             tp_t_c2 = tp_t_cross
             tp_c1_delay = 0.0
@@ -1476,42 +1529,55 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
                 spec_p = {"mode": "drive", "speed_kmh": a["speed_kmh"], "already_moving": True, "avoid": False,
                           "path": [road.end_point(tp_k2)]}
             elif rel in ("cross_left", "cross_right"):
-                left = rel == "cross_left"
-                d_left = (0.0 if road.one_way else road.Lw * W) + shoulder_m - 1.5
-                ps = None
-                cross_delay = 0.0
-                for _ in range(2 if road.varying else 1):      # the right edge (where the car starts or ends) depends on ps
-                    d_right = (road.right_edge_d(ps) if ps is not None else -road.L * W) - (shoulder_m - 1.5)
-                    d_start, d_end = (d_left, d_right) if left else (d_right, d_left)
-                    if straight_tp_cross and a is ev_actor:
-                        ps = tp_cross_s
-                        cross_delay = tp_c1_delay
-                    elif is_ev and event["type"] != "none" and not stop_behaviours:
-                        d_ego = lane_offset(road.L, lane_idx)
-                        t_cross = abs(d_start - d_ego) / max(v_a, 1.0)
-                        if agg_dt is None and abs(t_shift) < 1e-6:
-                            t_ego_conflict = t_cross + (1.0 if event["type"] == "near_miss" else 0.0)
-                            cross_delay = 0.0
-                        else:
-                            dt_c = float(agg_dt or 0.0)
-                            t_ego_conflict = max(T, t_cross - dt_c, 1.8)
-                            cross_delay = max(0.0, t_ego_conflict + dt_c - t_cross)
-                        ego_d_c = _ego_travel(plan_ego, v_e)(t_ego_conflict) if plan_ego.get("speed_profile") else (v_e * t_ego_conflict)
-                        ps = min(s_ego + ego_d_c, road.end_s - 20.0)
-                    else:
-                        ps = s_ego + max(a["distance_m"], 15.0) + 12.0 * n_cross
-                n_cross += 1
-                n_pts = max(int(abs(d_end - d_start) / 2.0), 4)
-                pts = [road.frame.to_xy(ps, d_start + (d_end - d_start) * j / n_pts) for j in range(n_pts + 1)]
-                head_a = road.lane_heading(ps) + (-90.0 if left else 90.0)
-                agents[vid] = {"type": a["type"], "x": pts[0][0], "y": pts[0][1], "heading": head_a}
-                if beh == "stopped" or v_a < 1.0:
-                    spec_p = {"mode": "static"}
-                else:
-                    spec_p = {"mode": "drive", "speed_kmh": a["speed_kmh"], "already_moving": True, "avoid": False,
+                if straight_tp_ltap and a is ev_actor and tp_ltap_sd:
+                    pts = [road.frame.to_xy(sb, db) for sb, db in tp_ltap_sd]
+                    head_a = road.lane_heading(tp_ltap_sd[0][0]) + 180.0
+                    agents[vid] = {"type": a["type"], "x": pts[0][0], "y": pts[0][1], "heading": head_a}
+                    v0_ltap = tp_ltap_prof[0][1] if tp_ltap_prof else a["speed_kmh"]
+                    spec_p = {"mode": "drive", "speed_kmh": v0_ltap, "already_moving": True, "avoid": False,
                               "polyline": [[round(x, 2), round(y, 2)] for x, y in pts]}
-                    if cross_delay > 0.05:
-                        spec_p["start"] = {"type": "time", "t": round(cross_delay, 2)}
+                    if tp_ltap_prof:
+                        prof_use = [[round(pt[0] + tp_c1_delay, 2), pt[1]] for pt in tp_ltap_prof]
+                        spec_p["speed_profile"] = prof_use
+                    if tp_c1_delay > 0.05:
+                        spec_p["start"] = {"type": "time", "t": round(tp_c1_delay, 2)}
+                else:
+                    left = rel == "cross_left"
+                    d_left = (0.0 if road.one_way else road.Lw * W) + shoulder_m - 1.5
+                    ps = None
+                    cross_delay = 0.0
+                    for _ in range(2 if road.varying else 1):      # the right edge (where the car starts or ends) depends on ps
+                        d_right = (road.right_edge_d(ps) if ps is not None else -road.L * W) - (shoulder_m - 1.5)
+                        d_start, d_end = (d_left, d_right) if left else (d_right, d_left)
+                        if straight_tp_cross and a is ev_actor:
+                            ps = tp_cross_s
+                            cross_delay = tp_c1_delay
+                        elif is_ev and event["type"] != "none" and not stop_behaviours:
+                            d_ego = lane_offset(road.L, lane_idx)
+                            t_cross = abs(d_start - d_ego) / max(v_a, 1.0)
+                            if agg_dt is None and abs(t_shift) < 1e-6:
+                                t_ego_conflict = t_cross + (1.0 if event["type"] == "near_miss" else 0.0)
+                                cross_delay = 0.0
+                            else:
+                                dt_c = float(agg_dt or 0.0)
+                                t_ego_conflict = max(T, t_cross - dt_c, 1.8)
+                                cross_delay = max(0.0, t_ego_conflict + dt_c - t_cross)
+                            ego_d_c = _ego_travel(plan_ego, v_e)(t_ego_conflict) if plan_ego.get("speed_profile") else (v_e * t_ego_conflict)
+                            ps = min(s_ego + ego_d_c, road.end_s - 20.0)
+                        else:
+                            ps = s_ego + max(a["distance_m"], 15.0) + 12.0 * n_cross
+                    n_cross += 1
+                    n_pts = max(int(abs(d_end - d_start) / 2.0), 4)
+                    pts = [road.frame.to_xy(ps, d_start + (d_end - d_start) * j / n_pts) for j in range(n_pts + 1)]
+                    head_a = road.lane_heading(ps) + (-90.0 if left else 90.0)
+                    agents[vid] = {"type": a["type"], "x": pts[0][0], "y": pts[0][1], "heading": head_a}
+                    if beh == "stopped" or v_a < 1.0:
+                        spec_p = {"mode": "static"}
+                    else:
+                        spec_p = {"mode": "drive", "speed_kmh": a["speed_kmh"], "already_moving": True, "avoid": False,
+                                  "polyline": [[round(x, 2), round(y, 2)] for x, y in pts]}
+                        if cross_delay > 0.05:
+                            spec_p["start"] = {"type": "time", "t": round(cross_delay, 2)}
             elif rel == "ahead":
                 gapd = a["distance_m"]
                 if is_ev and event["type"] != "none":
@@ -1794,7 +1860,12 @@ def build(spec, out_dir, scene_id="video_interpreter_0000_split"):
                     corridors.append((ic["lane_dst_d"] - d_ego_off, s_ic_fn, T + 2.0, t_sweep0))
             elif vid_c in agents and vid_c in protected_vids:
                 s_ev0, d_ev0 = road.frame.to_sd(agents[vid_c]["x"], agents[vid_c]["y"])
-                if p.get("polyline") and abs(agents[vid_c]["heading"] - road.lane_heading(s_ev0)) > 45.0:
+                if straight_tp_ltap and vid_c == idmap.get(ev_actor["id"]) and tp_ltap_sd:
+                    t_c_end = max(tp_t_c2, tp_t_cross + tp_c1_delay) + 1.5
+                    # Protect both the crossing zone at tp_cross_s and the oncoming approach lane before the turn
+                    corridors.append((0.0, lambda t, sc=tp_cross_s - s_ego_rp0: sc, t_c_end, 0.0, road.L * W + 6.0))
+                    corridors.append((0.5 * W - d_ego_off, lambda t, sc=s_ev0 - s_ego_rp0: sc - 6.0 * t, t_c_end, 0.0, 3.0))
+                elif p.get("polyline") and abs(agents[vid_c]["heading"] - road.lane_heading(s_ev0)) > 45.0:
                     t_c_end = (max(tp_t_c2, tp_t_cross + tp_c1_delay) + 1.5) if (straight_tp_cross and tp_t_cross is not None) else (T + 2.0)
                     corridors.append((0.0, lambda t, sc=s_ev0 - s_ego_rp0: sc, t_c_end, 0.0, road.L * W + 6.0))
                 elif p.get("mode") == "drive":

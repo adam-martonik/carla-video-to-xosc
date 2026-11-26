@@ -1,12 +1,15 @@
 """
-Frame probes that read the road and the traffic from the video with the local model's multiple-choice probabilities, and the
-coarse-to-fine crash-time search. Every probe returns None when the model is not available, so the caller keeps its defaults.
+Frame probes that read the road and the traffic from the video with calibrated probabilities
+(batched `/v1/systemone` via `vllm-d3-mini` when available, with automatic `Qwen3.5` `think=False`
+logprobs fallback), and coarse-to-fine crash-time search. Every probe returns None when the model
+is not available, so the caller keeps its defaults.
 """
 from agents import llm_backend, video_events
 
 BIN_LETTERS = "ABCD"
 BIN_COUNTS = (0, 2, 4, 8)
 BIN_OPTIONS = "\nA) none\nB) 1 or 2\nC) 3 to 5\nD) 6 or more"
+BIN_CRITERIA = {"A": "none (0 vehicles)", "B": "1 or 2 vehicles", "C": "3 to 5 vehicles", "D": "6 or more vehicles"}
 CTX = "A frame from a dashcam video. The camera is in the ego vehicle (the car that carries the camera, its hood is visible). "
 LANE_QUESTIONS = {
     "ego_lane_ahead": CTX + "How many vehicles are in the ego vehicle's own lane, ahead of it?",
@@ -49,14 +52,14 @@ def _times(duration, n, t0=None, t1=None, avoid=None, margin=1.5):
     return times
 
 
-def _avg_choice(video, times, question, letters):
+def _avg_choice(video, times, question, letters, think=False):
     acc = {k: 0.0 for k in letters}
     used = 0
     for t in times:
         fr = video_events.grab_frames(video, [t], width=512)
         if not fr:
             continue
-        p = llm_backend.choice_probabilities(question, fr, letters)
+        p = llm_backend.choice_probabilities(question, fr, letters, think=True) if think else llm_backend.choice_probabilities(question, fr, letters)
         for k in letters:
             acc[k] += p[k]
         used += 1
@@ -65,7 +68,167 @@ def _avg_choice(video, times, question, letters):
     return {k: v / used for k, v in acc.items()}
 
 
-def traffic_bins(video, duration, t_crash, n=10, t0=None, t1=None):
+def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, width=768):
+    """Single batched `/v1/systemone` multi-question probe over `n` pre-crash frames.
+    Reads road lanes, intersection, edges, one-way, curve, highway/urban class, yellow centerline,
+    and per-lane traffic bins in ONE forward pass per frame (~3 s total vs ~300+ s sequentially).
+    Returns dict {'roads', 'edges', 'traffic', 'curve', 'yellow_left', 'highway'} or None."""
+    try:
+        dur = max(float(duration), 0.5)
+        hi = min(dur, max(float(t_crash) + 1.5, 4.0)) if (t1 is None and t_crash is not None) else (dur if t1 is None else float(t1))
+        if t0 is None and t_crash is not None:
+            cand_lo = max(0.0, float(t_crash) - 5.5)
+            lo = cand_lo if hi - cand_lo >= 2.0 else 0.0
+        else:
+            lo = 0.0 if t0 is None else float(t0)
+        times = _times(dur, n, t0=lo, t1=hi, avoid=t_crash, margin=0.8)
+        pre_cut = (float(t_crash) - 0.25) if (t_crash is not None and float(t_crash) >= 2.0) else hi
+
+        questions = {
+            "lanes": {
+                "type": "choice",
+                "instructions": "How many driving lanes does the road have in the ego vehicle's OWN driving direction (not counting opposite traffic or parked cars)?",
+                "criteria": {"A": "1 lane", "B": "2 lanes", "C": "3 lanes", "D": "4 lanes", "E": "5 lanes", "F": "6 or more lanes"},
+            },
+            "intersection": {
+                "type": "noul",
+                "instructions": "Is there a signalized intersection where another street crosses the ego vehicle's road ahead, with overhead traffic lights or a crossing street?",
+            },
+            "edge_right": {
+                "type": "choice",
+                "instructions": "Look at the RIGHT outer boundary beside the rightmost lane of the ego vehicle's direction.",
+                "criteria": {
+                    "A": "a concrete barrier, jersey wall, retaining wall or metal guardrail",
+                    "B": "a curb, sidewalk or paved shoulder with NO concrete wall or guardrail",
+                    "C": "open ground, grass, dirt or sand with NO wall or guardrail",
+                },
+            },
+            "edge_left": {
+                "type": "choice",
+                "instructions": "Look at the LEFT boundary beside the leftmost lane of the ego vehicle's direction.",
+                "criteria": {
+                    "A": "a concrete barrier, jersey wall or metal guardrail",
+                    "B": "lanes with oncoming traffic driving toward the camera or a painted yellow median",
+                    "C": "a curb, sidewalk or paved shoulder with no barrier",
+                    "D": "open ground, grass, dirt or sand with no barrier",
+                },
+            },
+            "oncoming": {
+                "type": "noul",
+                "instructions": "Is there a separate set of lanes next to the ego vehicle's road with oncoming vehicles driving toward the camera?",
+            },
+            "curve": {
+                "type": "choice",
+                "instructions": "Looking at the road ahead, does it bend?",
+                "criteria": {"A": "it bends to the left", "B": "it bends to the right", "C": "it is straight"},
+            },
+            "yellow_left": {
+                "type": "noul",
+                "instructions": "Is a painted yellow center line (dividing opposite-direction traffic) directly next to the LEFT edge of the ego vehicle's own lane?",
+            },
+            "highway": {
+                "type": "noul",
+                "instructions": "Is this a divided multi-lane highway or freeway (not a city street or signalized intersection)?",
+            },
+            "ego_lane_ahead": {
+                "type": "choice",
+                "instructions": "How many vehicles are in the ego vehicle's own lane, ahead of it?",
+                "criteria": BIN_CRITERIA,
+            },
+            "left_lane": {
+                "type": "choice",
+                "instructions": "How many vehicles are in the lane or lanes to the LEFT of the ego vehicle driving the same way (choose A if none or no left lane)?",
+                "criteria": BIN_CRITERIA,
+            },
+            "right_lane": {
+                "type": "choice",
+                "instructions": "How many vehicles are in a lane to the RIGHT of the ego vehicle driving the same way (choose A if already in rightmost lane or none)?",
+                "criteria": BIN_CRITERIA,
+            },
+            "oncoming_cnt": {
+                "type": "choice",
+                "instructions": "How many oncoming vehicles are driving toward the camera in opposite-direction lanes (choose A if none)?",
+                "criteria": BIN_CRITERIA,
+            },
+        }
+
+        acc_lanes = {k: 0.0 for k in "ABCDEF"}
+        acc_er = {k: 0.0 for k in "ABC"}
+        acc_el = {k: 0.0 for k in "ABCD"}
+        acc_curv = {k: 0.0 for k in "ABC"}
+        acc_bins = {k: {b: 0.0 for b in BIN_LETTERS} for k in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")}
+        acc_cross = acc_onc = acc_yel = acc_hw = 0.0
+        used = 0
+        used_pre = 0
+        for t in times:
+            fr = video_events.grab_frames(video, [t], width=width)
+            if not fr:
+                continue
+            ans = llm_backend.decide(
+                questions, images=fr,
+                state="A front dashcam frame from the ego vehicle (the camera car).",
+            )
+            if not ans:
+                continue
+            for k in acc_lanes:
+                acc_lanes[k] += float((ans.get("lanes") or {}).get(k, 0.0))
+            for k in acc_er:
+                acc_er[k] += float((ans.get("edge_right") or {}).get(k, 0.0))
+            for k in acc_el:
+                acc_el[k] += float((ans.get("edge_left") or {}).get(k, 0.0))
+            for k in acc_curv:
+                acc_curv[k] += float((ans.get("curve") or {}).get(k, 0.0))
+            acc_cross += float(ans.get("intersection", 0.0))
+            acc_onc += float(ans.get("oncoming", 0.0))
+            acc_yel += float(ans.get("yellow_left", 0.0))
+            acc_hw += float(ans.get("highway", 0.0))
+            used += 1
+            if t <= pre_cut + 0.15 or used_pre == 0:
+                for dst, src in (("ego_lane_ahead", "ego_lane_ahead"), ("left_lane", "left_lane"),
+                                 ("right_lane", "right_lane"), ("oncoming", "oncoming_cnt")):
+                    for b in BIN_LETTERS:
+                        acc_bins[dst][b] += float((ans.get(src) or {}).get(b, 0.0))
+                used_pre += 1
+        if not used:
+            return None
+
+        lanes_p = {k: v / used for k, v in acc_lanes.items()}
+        n_lanes = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6}[max(lanes_p, key=lanes_p.get)]
+        r_p = {k: v / used for k, v in acc_er.items()}
+        l_p = {k: v / used for k, v in acc_el.items()}
+        c_p = {k: v / used for k, v in acc_curv.items()}
+
+        def pick(p, names):
+            k = max(p, key=p.get)
+            return names.get(k, "shoulder") if p[k] >= MIN_CHOICE_PROB else "shoulder"
+
+        yes_onc = acc_onc / used
+        edges = {
+            "edge_right": pick(r_p, {"A": "barrier", "B": "shoulder", "C": "open"}),
+            "edge_left": pick(l_p, {"A": "barrier", "B": "shoulder", "C": "shoulder", "D": "open"}),
+            "one_way": yes_onc < 0.25 or (yes_onc < 0.45 and l_p["B"] < 0.30),
+        }
+        traffic = {"rel_speed_kmh": 0.0}
+        for lane in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming"):
+            p = {b: acc_bins[lane][b] / max(used_pre, 1) for b in BIN_LETTERS}
+            traffic[lane] = 0 if p["A"] > 0.5 else int(round(sum(BIN_COUNTS[i] * p[l] for i, l in enumerate(BIN_LETTERS))))
+        return {
+            "roads": {
+                "lanes": n_lanes,
+                "lane_probs": {k: round(v, 2) for k, v in lanes_p.items()},
+                "intersection": round(acc_cross / used, 2),
+            },
+            "edges": edges,
+            "traffic": traffic,
+            "curve": CURVE_KEYS[max(c_p, key=c_p.get)],
+            "yellow_left": round(acc_yel / used, 3),
+            "highway": round(acc_hw / used, 3),
+        }
+    except Exception:
+        return None
+
+
+def traffic_bins(video, duration, t_crash, n=8, t0=None, t1=None):
     """Vehicles per lane group from the probabilities of four count bins, away from the crash moment.
     {"ego_lane_ahead", "left_lane", "right_lane", "oncoming": int, "rel_speed_kmh": 0.0} or None."""
     try:
@@ -95,7 +258,7 @@ def traffic_bins(video, duration, t_crash, n=10, t0=None, t1=None):
         return None
 
 
-def road_edges(video, duration, n=6, t0=None, t1=None):
+def road_edges(video, duration, n=6, t0=None, t1=None, think=False):
     """{"edge_right": barrier|shoulder|open, "edge_left": ..., "one_way": bool} or None."""
     try:
         times = _times(duration, n, t0, t1)
@@ -107,13 +270,13 @@ def road_edges(video, duration, n=6, t0=None, t1=None):
             fr = video_events.grab_frames(video, [t], width=640)
             if not fr:
                 continue
-            pr = llm_backend.choice_probabilities(RIGHT_EDGE_Q, fr, "ABC")
+            pr = llm_backend.choice_probabilities(RIGHT_EDGE_Q, fr, "ABC", think=think)
             for k in r:
                 r[k] += pr[k]
-            pl = llm_backend.choice_probabilities(LEFT_EDGE_Q, fr, "ABCD")
+            pl = llm_backend.choice_probabilities(LEFT_EDGE_Q, fr, "ABCD", think=think)
             for k in l:
                 l[k] += pl[k]
-            yes += llm_backend.yes_probability(ONCOMING_Q, fr)
+            yes += llm_backend.yes_probability(ONCOMING_Q, fr, think=think)
             used += 1
         if not used:
             return None
@@ -238,7 +401,6 @@ def refine_crash_time(candidates, score_fn, span=0.6, step=0.15):
     return (best_t, best) if best_t is not None else (None, 0.0)
 
 
-
 # ----------------------------------------------------------------------------------------- lanes that leave as a branch
 BRANCH_RISE_Q = (CTX + "Is there a road or lanes on the %s that are HIGHER than the ego vehicle's road, rising up on a ramp, "
                  "embankment or bridge? Answer YES or NO.")
@@ -250,16 +412,19 @@ FORK_SIDE_Q = (CTX + "Look ahead along the highway or road. Does the road split 
                "A) yes, lanes separate away on the LEFT side of the ego vehicle's road\n"
                "B) yes, lanes separate away on the RIGHT side of the ego vehicle's road\n"
                "C) no, the road does not split into separate roads")
-RISE_P = 0.5           # mean YES probability above which the lanes that leave climb (measured: 0.52-0.68 vs 0.08-0.40 without)
-SPLIT_P = 0.5          # ... above which they go on as a flat road of their own (a weaker cue: the plain question overlaps more)
+RISE_P = 0.5           # mean YES probability above which the lanes that leave climb (chat logprobs); decision mode uses RISE_P_DECISION
+RISE_P_DECISION = 0.36  # calibrated threshold for vllm-d3-mini noul probabilities approaching a rising ramp
+SPLIT_P = 0.5          # ... above which they go on as a flat road of their own
+SPLIT_P_DECISION = 0.42
 
 
-def branch_evidence(video, t, side, duration, n=4, span=4.0):
-    """(P(lanes on `side` go on as a separate road), P(that road rises)) from frames around and after video time t
-    (approaching the gore through passing it), when lanes leave the ego road on that side. (0, 0) when unavailable."""
+def branch_evidence(video, t, side, duration, n=4, span=4.0, think=False):
+    """(P(lanes on `side` go on as a separate road), P(that road rises)) from frames APPROACHING the gore
+    (before the ego passes behind any embankment), when lanes leave the ego road on that side. (0, 0) when unavailable."""
     try:
-        t0 = max(float(t) - 1.0, 0.0)
-        t1 = min(float(t) + span, max(float(duration) - 0.1, 0.0))
+        # Look primarily BEFORE t (approaching the gore where the diverging ramp & elevation are visible in forward FOV)
+        t0 = max(float(t) - 3.5, 0.0)
+        t1 = min(max(float(t) + 0.5, t0 + 1.5), max(float(duration) - 0.1, 0.0))
         if t1 <= t0:
             t1 = max(float(duration) - 0.1, 0.0)
         times = [t0 + (t1 - t0) * i / max(n - 1, 1) for i in range(n)]
@@ -269,26 +434,89 @@ def branch_evidence(video, t, side, duration, n=4, span=4.0):
             fr = video_events.grab_frames(video, [tt], width=640)
             if not fr:
                 continue
-            ps += llm_backend.yes_probability(BRANCH_SPLIT_Q % (word, word), fr)
-            pr += llm_backend.yes_probability(BRANCH_RISE_Q % word, fr)
+            ps += llm_backend.yes_probability(BRANCH_SPLIT_Q % (word, word), fr, think=think)
+            pr += llm_backend.yes_probability(BRANCH_RISE_Q % word, fr, think=think)
             used += 1
         return (ps / used, pr / used) if used else (0.0, 0.0)
     except Exception:
         return 0.0, 0.0
 
 
-def fork_side(video, t, duration, n=4, span=4.5):
-    """Comparative left-vs-right fork probe around video time t: {'left', 'right', 'none'} probabilities, or None."""
+def fork_side(video, t, duration, n=4, span=4.0, think=False):
+    """Comparative left-vs-right fork probe APPROACHING video time t: {'left', 'right', 'none'} probabilities, or None."""
     try:
-        t0 = max(float(t) - 1.5, 0.0)
-        t1 = min(float(t) + span - 1.5, max(float(duration) - 0.1, 0.0))
+        t0 = max(float(t) - 3.5, 0.0)
+        t1 = min(max(float(t) + 0.5, t0 + 1.5), max(float(duration) - 0.1, 0.0))
         if t1 <= t0:
             t1 = max(float(duration) - 0.1, 0.0)
         times = [t0 + (t1 - t0) * i / max(n - 1, 1) for i in range(n)]
-        p = _avg_choice(video, times, FORK_SIDE_Q, "ABC")
+        p = _avg_choice(video, times, FORK_SIDE_Q, "ABC", think=think)
         return {"left": round(p["A"], 3), "right": round(p["B"], 3), "none": round(p["C"], 3)}
     except Exception:
         return None
+
+
+def branch_probe_batched(video, t, duration, n=5, width=768):
+    """Batched `/v1/systemone` branch & fork-side probe over `n` frames approaching video time `t` (4 calls vs 20).
+    Returns ({'left': (p_split, p_rise), 'right': (p_split, p_rise)}, {'left', 'right', 'none'}) or (None, None)."""
+    try:
+        t0 = max(float(t) - 3.5, 0.0)
+        t1 = min(max(float(t) + 0.5, t0 + 1.5), max(float(duration) - 0.1, 0.0))
+        if t1 <= t0:
+            t1 = max(float(duration) - 0.1, 0.0)
+        times = [t0 + (t1 - t0) * i / max(n - 1, 1) for i in range(n)]
+        qs = {
+            "left_split": {
+                "type": "noul",
+                "instructions": "Look at the LEFT side of the ego vehicle's road. Do some lanes on the LEFT separate away as a different carriageway, highway fork, exit ramp or flyover?",
+            },
+            "left_rise": {
+                "type": "noul",
+                "instructions": "Is there a road or lanes on the LEFT that are HIGHER than the ego vehicle's road, rising up on a ramp, embankment or bridge?",
+            },
+            "right_split": {
+                "type": "noul",
+                "instructions": "Look at the RIGHT side of the ego vehicle's road. Do some lanes on the RIGHT separate away as a different carriageway, highway fork, exit ramp or flyover?",
+            },
+            "right_rise": {
+                "type": "noul",
+                "instructions": "Is there a road or lanes on the RIGHT that are HIGHER than the ego vehicle's road, rising up on a ramp, embankment or bridge?",
+            },
+            "fork_side": {
+                "type": "choice",
+                "instructions": "Looking ahead along the road, does it split or fork so that some lanes separate away as a different road, exit ramp, or flyover?",
+                "criteria": {
+                    "A": "yes, lanes separate away on the LEFT side of the ego vehicle's road",
+                    "B": "yes, lanes separate away on the RIGHT side of the ego vehicle's road",
+                    "C": "no, the road does not split into separate roads",
+                },
+            },
+        }
+        ls = lr = rs = rr = 0.0
+        fs_acc = {"A": 0.0, "B": 0.0, "C": 0.0}
+        used = 0
+        for tt in times:
+            fr = video_events.grab_frames(video, [tt], width=width)
+            if not fr:
+                continue
+            ans = llm_backend.decide(qs, images=fr, state="A front dashcam frame from the ego vehicle driving on a road.")
+            if not ans:
+                continue
+            ls += float(ans.get("left_split", 0.0))
+            lr += float(ans.get("left_rise", 0.0))
+            rs += float(ans.get("right_split", 0.0))
+            rr += float(ans.get("right_rise", 0.0))
+            fp = ans.get("fork_side") or {}
+            for k in fs_acc:
+                fs_acc[k] += float(fp.get(k, 0.0))
+            used += 1
+        if not used:
+            return None, None
+        ev = {"left": (ls / used, lr / used), "right": (rs / used, rr / used)}
+        fs = {"left": round(fs_acc["A"] / used, 3), "right": round(fs_acc["B"] / used, 3), "none": round(fs_acc["C"] / used, 3)}
+        return ev, fs
+    except Exception:
+        return None, None
 
 
 def estimate_environment(video, duration, n=4):

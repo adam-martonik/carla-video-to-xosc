@@ -149,8 +149,31 @@ def analyze(path, top=0.15, bottom=0.18):
         eff_dur = round(float(t_replay_cut), 2)
         events.append({"t": eff_dur, "type": "replay", "of_t": round(float(t_replay_src), 2), "score": 1.0})
     events.sort(key=lambda e: e["t"])
+    # Camera impact impulse series (0.5 s bins): sudden vertical/pitch optical-flow spike
+    # or abrupt ego speed drop (computed from existing flow with zero extra video decode).
+    # Z-score the SIGNED derivatives with a floor on scale so clipped zeros never make MAD=0.
+    imp_series = []
+    if len(t) >= 4:
+        ddy_s = np.diff(dy, prepend=dy[0])
+        dsp_s = -np.diff(sp_s, prepend=sp_s[0])
+        med_dy = float(np.median(ddy_s))
+        mad_dy = float(np.median(np.abs(ddy_s - med_dy)))
+        scale_dy = max(1.4826 * mad_dy, 0.5 * float(np.std(ddy_s)), 0.15)
+        z_dy = np.abs(ddy_s - med_dy) / scale_dy
+        med_sp = float(np.median(dsp_s))
+        mad_sp = float(np.median(np.abs(dsp_s - med_sp)))
+        scale_sp = max(1.4826 * mad_sp, 0.5 * float(np.std(dsp_s)), 0.10)
+        z_sp = np.maximum(0.0, (dsp_s - med_sp) / scale_sp)
+        raw_imp = np.clip((np.maximum(z_dy, z_sp) - 3.5) / 6.5, 0.0, 1.0)
+        t_bin = 0.5
+        while t_bin < eff_dur - 0.2:
+            mask = (t >= t_bin - 0.35) & (t <= t_bin + 0.35)
+            val = float(raw_imp[mask].max()) if mask.any() else 0.0
+            imp_series.append({"t": round(t_bin, 2), "impulse": round(val, 3)})
+            t_bin += 0.5
     return {"video": path, "duration_s": dur_s, "effective_duration_s": eff_dur, "fps": fps, "analysis_samples": int(len(t)),
             "speed_proxy": [round(float(v), 2) for v in sp_s[::max(int(ANALYSIS_FPS), 1)]],
+            "impulse_series": imp_series,
             "events": events}
 
 
@@ -349,3 +372,182 @@ def ego_motion_metrics(path, t_crash, duration):
         "ego_stopped": bool(pre_e < 0.35),
         "camera_steady": bool(pre_e < 0.35 and imp_e < 0.35 and imp_bg < 0.35),
     }
+
+
+def build_vfr_schedule(t_crash, duration, hi_fps=8.0, mid_fps=4.0, lo_fps=2.0,
+                       hi_span=1.5, mid_span=4.0, pre_max=10.0, post_max=2.5):
+    """Variable Frame Rate (VFR) timestamps centered on `t_crash`:
+      - [t_crash - hi_span, t_crash + hi_span]   -> hi_fps (default 8 fps)
+      - [t_crash - mid_span, t_crash - hi_span)  -> mid_fps (default 4 fps)
+      - (t_crash + hi_span, t_crash + post_max]  -> mid_fps (default 4 fps)
+      - [max(0, t_crash - pre_max), t_crash - mid_span) -> lo_fps (default 2 fps)
+      - > t_crash + post_max -> skipped (0 fps)
+    Returns sorted unique timestamps in [0, max(duration - 0.05, 0.0)]."""
+    dur = max(float(duration), 0.1)
+    t_hi_cap = max(dur - 0.05, 0.0)
+    if t_crash is None:
+        step = 1.0 / max(float(lo_fps), 0.5)
+        ts = []
+        t = 0.0
+        while t <= t_hi_cap + 1e-6:
+            ts.append(round(t, 3))
+            t += step
+        return ts
+
+    tc = max(0.0, min(float(t_crash), t_hi_cap))
+    t_start = max(0.0, tc - float(pre_max))
+    t_end = min(t_hi_cap, tc + float(post_max))
+    zones = [
+        (t_start, max(t_start, tc - float(mid_span)), float(lo_fps)),
+        (max(t_start, tc - float(mid_span)), max(t_start, tc - float(hi_span)), float(mid_fps)),
+        (max(t_start, tc - float(hi_span)), min(t_end, tc + float(hi_span)), float(hi_fps)),
+        (min(t_end, tc + float(hi_span)), t_end, float(mid_fps)),
+    ]
+    ts = set()
+    for a, b, fps in zones:
+        if b < a - 1e-6 or fps <= 0:
+            continue
+        step = 1.0 / fps
+        t = a
+        while t <= b + 1e-6:
+            ts.add(round(min(max(t, 0.0), t_hi_cap), 3))
+            t += step
+    ts.add(round(tc, 3))
+    return sorted(ts)
+
+
+def physical_crash_proposals(raw_tracks, frame_w, frame_h, duration, impulse_series=None, step=0.5):
+    """Fast zero-LLM physical crash-likelihood curve over [0.5 .. duration-0.4] from YOLO+ByteTrack boxes & flow impulse.
+
+    Combines 4 complementary physical cues:
+      - loom: rapidly expanding vehicle box entering/filling the forward center (e.g. crossing T-bone / rear-end)
+      - cutin_exit: vehicle moving laterally INWARD toward image center (countering perspective drift) while growing close
+      - pair_overlap: two non-hood tracks at matching ground depth converging into box overlap/contact (3rd-party crash)
+      - impulse: sudden camera vertical/rotational jolt or deceleration spike from optical flow
+    Returns [{"t", "loom", "cutin_exit", "pair_overlap", "impulse", "phys_score"}]."""
+    w = max(float(frame_w or 640.0), 1.0)
+    h = max(float(frame_h or 360.0), 1.0)
+    dur = max(float(duration or 1.0), 0.5)
+
+    # Filter permanent ego-hood detections (very wide bottom box persisting > 2.5 s)
+    clean_tracks = {}
+    for tid, obs in (raw_tracks or {}).items():
+        if not obs:
+            continue
+        ws = [o["box"][2] - o["box"][0] for o in obs]
+        y2s = [o["box"][3] for o in obs]
+        span_t = float(obs[-1]["t"]) - float(obs[0]["t"])
+        if float(np.median(ws)) > 0.70 * w and float(np.median(y2s)) > 0.80 * h and span_t >= 2.5:
+            continue
+        clean_tracks[tid] = obs
+
+    # Pre-index per-track motion descriptors and per-observation entries
+    obs_all = []
+    cutin_events = []
+    loom_events = []
+    for tid, obs in clean_tracks.items():
+        cxs = [0.5 * (o["box"][0] + o["box"][2]) / w for o in obs]
+        ws = [(o["box"][2] - o["box"][0]) / w for o in obs]
+        hs = [(o["box"][3] - o["box"][1]) / h for o in obs]
+        y2s = [o["box"][3] / h for o in obs]
+        ts = [float(o["t"]) for o in obs]
+        for i, o in enumerate(obs):
+            # Look back up to 1.2 s for growth & lateral shift
+            j0 = i
+            while j0 > 0 and ts[i] - ts[j0 - 1] <= 1.2:
+                j0 -= 1
+            dw = ws[i] - ws[j0]
+            dcx = cxs[i] - cxs[j0]
+            ar = (o["box"][2] - o["box"][0]) / max(o["box"][3] - o["box"][1], 1.0)
+            obs_all.append({
+                "tid": tid, "t": ts[i], "box": o["box"], "cx": cxs[i], "wf": ws[i], "hf": hs[i],
+                "y2f": y2s[i], "ar": ar, "dw": dw, "dcx": dcx, "is_last": i == len(obs) - 1,
+            })
+            # 1) Loom / center intrusion
+            if ws[i] >= 0.28 and 0.10 <= cxs[i] <= 0.90:
+                grow_boost = 1.0 if dw >= 0.08 else (0.65 if dw >= 0.03 else 0.25)
+                sc_loom = min(1.0, max(0.0, (ws[i] - 0.22) / 0.48) * grow_boost)
+                if ar >= 1.6 and ws[i] >= 0.40:
+                    sc_loom = min(1.0, sc_loom * 1.25)
+                if sc_loom > 0.05:
+                    loom_events.append((ts[i], sc_loom))
+            # 2) Close inward lateral cut-in (against perspective outward drift)
+            if i >= 1 and ws[i] >= 0.14 and y2s[i] >= 0.55:
+                inward = 0.0
+                if cxs[j0] < 0.45 and dcx >= 0.04:
+                    inward = dcx
+                elif cxs[j0] > 0.55 and dcx <= -0.04:
+                    inward = -dcx
+                if inward > 0.0:
+                    sc_ci = min(1.0, (inward / 0.18) * min(1.0, ws[i] / 0.25))
+                    if i == len(obs) - 1 and (o["box"][0] <= 0.12 * w or o["box"][2] >= 0.88 * w or y2s[i] >= 0.78):
+                        sc_ci = min(1.0, sc_ci * 1.35)
+                    cutin_events.append((ts[i], sc_ci))
+
+    # 3) Pairwise box overlap / convergence at similar ground depth (3rd-party crash)
+    pair_events = []
+    # Group observations into 0.25 s time buckets
+    buckets = {}
+    for ob in obs_all:
+        b = int(round(ob["t"] * 4.0))
+        buckets.setdefault(b, []).append(ob)
+    for b, items in buckets.items():
+        if len(items) < 2:
+            continue
+        t_b = b * 0.25
+        for i in range(len(items)):
+            a = items[i]
+            for j in range(i + 1, len(items)):
+                c = items[j]
+                if a["tid"] == c["tid"]:
+                    continue
+                ba, bc = a["box"], c["box"]
+                vov = max(0.0, min(ba[3], bc[3]) - max(ba[1], bc[1]))
+                min_h = max(min(ba[3] - ba[1], bc[3] - bc[1]), 1.0)
+                if vov < 0.25 * min_h:
+                    continue
+                if abs(a["y2f"] - c["y2f"]) > 0.18:
+                    continue
+                h_gap = max(0.0, bc[0] - ba[2], ba[0] - bc[2])
+                if h_gap > 0.06 * w:
+                    continue
+                big_cross = (max(a["wf"], c["wf"]) >= 0.18 and max(a["ar"], c["ar"]) >= 1.65)
+                # Require genuine relative horizontal convergence toward each other (rejects parallel highway cars
+                # that merely drift outward from the vanishing point and overlap in 2D perspective).
+                rel_sep = c["cx"] - a["cx"]
+                rel_vel = c["dcx"] - a["dcx"]
+                converging = (rel_sep * rel_vel < -0.025)
+                if big_cross and converging:
+                    closeness = max(0.0, 1.0 - h_gap / (0.06 * w))
+                    size_w = min(1.0, max(a["wf"], c["wf"]) / 0.35)
+                    sc_p = min(1.0, 0.45 + 0.55 * closeness * size_w)
+                    pair_events.append((t_b, sc_p))
+
+    imp_map = [(float(x["t"]), float(x["impulse"])) for x in (impulse_series or [])]
+
+    def _peak_near(ev_list, tc, half=0.45):
+        vals = [sc for tt, sc in ev_list if abs(tt - tc) <= half]
+        return max(vals) if vals else 0.0
+
+    out = []
+    t = 0.5
+    while t < dur - 0.35:
+        lm = _peak_near(loom_events, t)
+        ci = _peak_near(cutin_events, t)
+        po = _peak_near(pair_events, t)
+        im = _peak_near(imp_map, t, half=0.4)
+        # Physical score: strong single physical event OR corroborated cut-in/loom + impulse
+        base = max(lm, po, 0.85 * ci)
+        bonus = 0.30 * im if (base > 0.10 or im >= 0.55) else 0.10 * im
+        ps = min(1.0, base + bonus)
+        out.append({
+            "t": round(t, 2),
+            "loom": round(lm, 3),
+            "cutin_exit": round(ci, 3),
+            "pair_overlap": round(po, 3),
+            "impulse": round(im, 3),
+            "phys_score": round(ps, 3),
+        })
+        t += step
+    return out
+

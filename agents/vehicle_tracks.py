@@ -303,8 +303,9 @@ def converging_cutin_track(tracks, t_crash, side="left", window=(-2.5, 2.5), col
     lane_offset = max(1, int(round(d_start / max(lane_w, 1.0))))
     v_tr = [abs(v) for v in (tr.get("v") or [])]
     v_prev = [abs(v) for v in (prev.get("v") or [])] if prev else []
-    if len(v_prev) >= 4 and v_tr:
-        v_meas = min(float(np.median(v_prev)), float(np.median(v_tr)))
+    # Prefer the active cut-in track's own median speed so an earlier slower congested segment does not drag c1 down.
+    if len(v_tr) >= 4:
+        v_meas = float(np.median(v_tr))
     else:
         v_vals = v_tr + v_prev
         v_meas = float(np.median(v_vals)) if v_vals else 0.0

@@ -254,7 +254,7 @@ def resolve_dashcam_actors(plan, actors, agents_meta=None, mode="colliders"):
 
     def _priority(aid):
         if aid == ego and aid in raw_cands:
-            return (0, 0, aid)
+            return (-1, 0, 0.0, aid)
         spec = pa.get(aid) or {}
         is_aggressor = bool(spec.get("intercept")) or (bool(spec.get("polyline")) and rev_id.get(aid) == "c1")
         if not is_aggressor and rev_id.get(aid) == "c1" and any(rev_id.get(x) == "c2" for x in cands):
