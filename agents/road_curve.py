@@ -112,11 +112,13 @@ def centerline_from_yaw(t, yaw_rate, speed, min_radius_m=150.0, length_m=300.0, 
     xs, ys, cum = [0.0], [0.0], [0.0]
     kabs = 0.0
     n_moving = 0
+    k_last = 0.0
     for i in range(n):
         dt = dts[i] if i < n - 1 else med_dt
         if v[i] >= MIN_SPEED_MS:
             n_moving += 1
             k = max(-kmax, min(kmax, w[i] / v[i]))
+            k_last = k
             kabs = max(kabs, abs(k))
             ds = v[i] * dt
             h += k * ds
@@ -126,10 +128,27 @@ def centerline_from_yaw(t, yaw_rate, speed, min_radius_m=150.0, length_m=300.0, 
             ys.append(y)
             cum.append(cum[-1] + ds)
     total = cum[-1]
-    if total < length_m:                      # continue straight with the last heading
-        xs.append(x + (length_m - total) * math.cos(h))
-        ys.append(y + (length_m - total) * math.sin(h))
-        cum.append(float(length_m))
+    if total < length_m:
+        # Smooth clothoid-like exit transition (linearly decay residual curvature k_last -> 0 over up to 40 m)
+        # before continuing straight so OpenDRIVE has no abrupt curvature kink.
+        rem = float(length_m) - total
+        if abs(k_last) > 1e-4 and rem > 4.0:
+            ramp_len = min(40.0, rem)
+            n_st = max(int(round(ramp_len / 2.0)), 2)
+            ds_r = ramp_len / n_st
+            for step_i in range(n_st):
+                k_step = k_last * (1.0 - (step_i + 0.5) / n_st)
+                h += k_step * ds_r
+                x += ds_r * math.cos(h)
+                y += ds_r * math.sin(h)
+                total += ds_r
+                xs.append(x)
+                ys.append(y)
+                cum.append(total)
+        if total < length_m - 1e-3:
+            xs.append(x + (length_m - total) * math.cos(h))
+            ys.append(y + (length_m - total) * math.sin(h))
+            cum.append(float(length_m))
     grid = np.arange(0.0, length_m + 1e-9, 2.0)
     px = np.interp(grid, cum, xs)
     py = np.interp(grid, cum, ys)

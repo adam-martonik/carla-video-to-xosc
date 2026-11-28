@@ -435,7 +435,9 @@ class TestSceneFixes(unittest.TestCase):
         with open(os.path.join(tmp.name, "fx_scene_obj.txt"), encoding="utf-8") as f:
             agents = ast.literal_eval(f.readline())
         v_r1 = plan["idmap"]["r1"]
-        self.assertGreater(plan["agents"][v_r1].get("spawn_at_s", 0.0), 0.0)
+        # Rule 1: r1 spawns on-road at t = 0.0 (never deferred mid-sim pop-in) with a continuous track
+        self.assertEqual(plan["agents"][v_r1].get("spawn_at_s", 0.0), 0.0)
+        self.assertAlmostEqual(plan["agents"][v_r1]["kinematic_track"][0][0], 0.0, places=2)
         v_r2 = plan["idmap"]["r2"]
         self.assertAlmostEqual(-agents[v_r2]["location"][1], -lane_offset(2, 1), delta=0.1)
         v_r3 = plan["idmap"]["r3"]
@@ -943,6 +945,8 @@ class TestForkAndResilienceFixes(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         plan = scene_builder.build(spec, tmp.name, "br_pop")
-        self.assertIn("br1", plan["idmap"])
+        # Rule 3: Never fabricate synthetic branch cruisers (br1/br2) on an empty diverging branch
+        self.assertNotIn("br1", plan["idmap"])
+        self.assertNotIn("br2", plan["idmap"])
         self.assertIn("fork", plan["road"])
         self.assertEqual(plan["road"]["no_shoulder_sides"], {"branch": ["right"], "eastbound_after": ["left"]})

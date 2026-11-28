@@ -197,6 +197,8 @@ secrets.json
 
 # YOLO detector weights (AGPL-3.0, downloaded on first use by agents/vehicle_tracks.py)
 models/yolo/*.pt
+models/yolo/*.onnx
+models/depth/
 
 # Ground-truth commentary text files
 data/*.txt

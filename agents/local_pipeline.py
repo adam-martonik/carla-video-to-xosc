@@ -173,11 +173,11 @@ def window_scores_rich(video, t, duration, width=448):
         return 0.0, 0.0, 0.0
 
 
-def window_scores(video, t, duration, width=448):
+def window_scores(video, t, duration, width=576):
     """[cut-in probability, contact probability] for the 4-frame window around t."""
     from agents import llm_backend, video_events
     if llm_backend.can_batch_decisions():
-        imp, cut, _ = window_scores_rich(video, t, duration, width=min(width, 384))
+        imp, cut, _ = window_scores_rich(video, t, duration, width=min(width, 576))
         return [cut, imp]
     fr = video_events.grab_frames(video, [min(max(t - 0.375 + 0.25 * i, 0.0), max(duration - 0.1, 0.0)) for i in range(4)], width=width)
     try:
@@ -217,7 +217,7 @@ def fuse_crash_scores(vlm_rows, phys_proposals=None):
     return out
 
 
-def crash_scores(video, duration, step=None, width=448, phys_proposals=None, log_fn=log):
+def crash_scores(video, duration, step=None, width=576, phys_proposals=None, log_fn=log):
     """Coarse crash likelihood across the video: batched decision-model sweep fused with physical YOLO/flow proposals."""
     from agents import llm_backend
     eff_step = float(step) if step is not None else (1.0 if llm_backend.is_decision_mode() else 0.5)
@@ -979,14 +979,18 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
     """Camera, ego travel, stitched vehicle tracks and the bird's-eye lane map of the simulated stretch (agents/camera_geom,
     vehicle_tracks, bev_lanes). Each subsystem degrades independently so a missing/offline YOLO still keeps camera
     calibration, overlay ego speed profile, and TwinLiteNet BEV lane mapping. Returns a JSON-able dict or None."""
-    from agents import bev_lanes, camera_geom, lane_lines, vehicle_tracks
+    from agents import bev_lanes, camera_geom, depth_geom, lane_lines, vehicle_tracks, visual_odometry
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}
     ego_hit_moving = (ev_m.get("type") == "collision" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
-    # For ego-involved collisions, cap BEV/track accumulation shortly after impact so post-crash shoulder swerving
-    # and hard braking neither corrupt the lane count (spurious 3->2 drop) nor spawn crawling post-crash vehicles.
-    post_pad = 1.5 if ego_hit_moving else 5.0
+    # Keep tracking up to +2.5 s past t_crash so converging_cutin_track sees the full impact window even if coarse
+    # t_crash is slightly early, while capping BEV lane accumulation at +1.2 s so post-crash swerves don't distort lanes.
+    post_pad = 2.5 if ego_hit_moving else 5.0
     t_lo, t_hi = max(t_v0 - 0.5, 0.0), min(max(duration - 0.1, 0.0), t_v0 + T + post_pad)
+    t_bev_hi = min(t_hi, t_v0 + T + 1.2) if ego_hit_moving else t_hi
+    vo = None
+    depth_used = False
+    depth_grade = None
     try:
         if lane_rows is None:
             lane_rows = lane_lines.lane_timeline(video, t_lo, t_hi)
@@ -998,6 +1002,11 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
         pre_rows = [r for r in lane_rows if float(r.get("t", 0.0)) <= t_pre_cap]
         cam_rows = pre_rows if sum(1 for r in pre_rows if r.get("vp")) >= 3 else lane_rows
         cam, cnote = camera_geom.calibrate(cam_rows, (h, lane_lines.WIDTH))
+        cam.k1 = camera_geom.estimate_radial_k1(cam_rows, (h, lane_lines.WIDTH))
+        try:
+            vo = visual_odometry.estimate_ego_vo(video, t_lo, t_hi, cam_height_m=cam.H, vy_frac=cam.vy / max(float(h), 1.0))
+        except Exception:
+            vo = None
         times = [round(t_lo + 0.5 * i, 2) for i in range(int((t_hi - t_lo) / 0.5) + 2)]
         ov = overlay_speeds(caps, times)
         known = [v for _, v in ov if v is not None]
@@ -1007,10 +1016,19 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
             source = "overlay"
         else:
             v0 = 0.0 if stopped else float(spec["ego"]["speed_kmh"]) / 3.6
+            # When no HUD speedometer exists and ego is moving, sanity-blend VO optical-flow speed if plausible
+            if not stopped and vo and vo.get("moving_frac", 0.0) >= 0.55 and vo.get("flow_speed_ms"):
+                import numpy as _np
+                nz = [v_ for v_ in vo["flow_speed_ms"] if 2.5 <= v_ <= 36.0]
+                if len(nz) >= 6:
+                    v_vo = float(_np.median(nz))
+                    if 0.45 * v0 <= v_vo <= 1.85 * max(v0, 6.0):
+                        v0 = 0.65 * v0 + 0.35 * v_vo
             speeds, source = [(t_lo, v0), (t_hi, v0)], "scene speed (no overlay)"
         s_ego = camera_geom.travel(speeds, t_v0)
         curve = camera_geom.RoadCurve(spec["road"].get("centerline"))
         vx_at = camera_geom.vx_series(lane_rows, cam.vx)
+        vy_at = camera_geom.vy_series(lane_rows, cam.vy, vo=vo, frame_h=h)
         if source == "overlay":                    # distances ahead (and so other cars' speeds) depend on the focal length
             import numpy as np
             sp_t, sp_v = [t for t, _ in speeds], [v for _, v in speeds]
@@ -1033,11 +1051,26 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
     tracks, obs, yolo_err = [], [], None
     try:
         if raw_tracks is not None:
-            raw = {tid: [o for o in v_ if t_lo - 0.1 <= o["t"] <= t_hi + 0.1] for tid, v_ in raw_tracks.items()}
+            raw = {tid: [dict(o) for o in v_ if t_lo - 0.1 <= o["t"] <= t_hi + 0.1] for tid, v_ in raw_tracks.items()}
             raw = {tid: v_ for tid, v_ in raw.items() if v_}
         else:
             raw = vehicle_tracks.detect_tracks(video, t_lo, t_hi, lane_lines.WIDTH, crops_out=crops_map)
-        tracks = vehicle_tracks.to_road_tracks(raw, cam, s_ego, y_b, curve=curve, vx_at=vx_at, stitch=True, crops_map=crops_map)
+        depth_grade = None
+        try:
+            crop_d = lane_lines._video_crop(video)
+            kf_depths = depth_geom.extract_keyframe_depths(video, t_lo, t_hi, lane_lines.WIDTH, h, crop=crop_d)
+            if kf_depths:
+                n_ann = depth_geom.annotate_tracks_with_depth(raw, kf_depths)
+                depth_used = n_ann > 0
+                if depth_used:
+                    cnote += "; metric depth fused on %d observations (%d keyframes)" % (n_ann, len(kf_depths))
+                dg_info = depth_geom.estimate_road_grade_from_depths(kf_depths, cam, y_bottom=y_b)
+                if isinstance(dg_info, dict) and dg_info.get("hint") != "flat":
+                    depth_grade = float(dg_info["grade"])
+                    cnote += "; road grade %.1f%% (%s) from depth" % (depth_grade * 100.0, dg_info.get("hint"))
+        except Exception as de:
+            log_fn("metric depth skipped: %s" % de)
+        tracks = vehicle_tracks.to_road_tracks(raw, cam, s_ego, y_b, curve=curve, vx_at=vx_at, vy_at=vy_at, stitch=True, crops_map=crops_map)
         obs = [(o["t"], o["box"]) for v_ in raw.values() for o in v_]
     except Exception as e:
         yolo_err = str(e)
@@ -1046,7 +1079,7 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
     try:
         import numpy as np
         boxes_fn = (lambda t: [b for tt, b in obs if abs(tt - t) < 0.06]) if obs else None
-        grid = bev_lanes.accumulate(video, cam, s_ego, t_lo, t_hi, y_b, boxes_fn, curve=curve, vx_at=vx_at)
+        grid = bev_lanes.accumulate(video, cam, s_ego, t_lo, t_bev_hi, y_b, boxes_fn, curve=curve, vx_at=vx_at)
         road_sp = spec.get("road") or {}
         ego_lane = (spec.get("ego") or {}).get("lane")
         blocked_ego = tuple(
@@ -1083,24 +1116,33 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
     if bev_err:
         note += " [BEV degraded: %s]" % bev_err[:120]
     return {"camera": cam.to_dict(), "speeds": [[round(t, 2), round(v, 2)] for t, v in speeds], "speed_source": source,
-            "tracks": tracks, "lane_samples": samples, "t_v0": t_v0, "t_hi": t_hi, "note": note}
+            "tracks": tracks, "lane_samples": samples, "t_v0": t_v0, "t_hi": t_hi, "note": note,
+            "depth_used": depth_used, "depth_grade": depth_grade, "vo": vo}
 
 
 def measure_crossroad_scene(spec, video, duration, caps, t_crash, log_fn=log, raw_tracks=None, crops_map=None):
     """Calibrated camera + stitched road-coordinate vehicle tracks for a crossroad scenario, enabling
     fine-grained vehicle-type classification and full multi-vehicle replay on intersections too."""
-    from agents import camera_geom, lane_lines, vehicle_tracks
+    from agents import camera_geom, depth_geom, lane_lines, vehicle_tracks, visual_odometry
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}
     ego_hit_moving = (ev_m.get("type") == "collision" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
     post_pad = 1.2 if ego_hit_moving else 3.5
     t_lo, t_hi = max(t_v0 - 0.5, 0.0), min(max(duration - 0.1, 0.0), t_v0 + T + post_pad)
+    vo = None
+    depth_used = False
+    depth_grade = None
     try:
         y_b, h = lane_lines.road_bottom(video)
         if y_b is None or h is None:
             return None
         lane_rows = lane_lines.lane_timeline(video, t_lo, t_hi)
         cam, cnote = camera_geom.calibrate(lane_rows, (h, lane_lines.WIDTH))
+        cam.k1 = camera_geom.estimate_radial_k1(lane_rows, (h, lane_lines.WIDTH))
+        try:
+            vo = visual_odometry.estimate_ego_vo(video, t_lo, t_hi, cam_height_m=cam.H, vy_frac=cam.vy / max(float(h), 1.0))
+        except Exception:
+            vo = None
         times = [round(t_lo + 0.5 * i, 2) for i in range(int((t_hi - t_lo) / 0.5) + 2)]
         ov = overlay_speeds(caps, times)
         known = [v for _, v in ov if v is not None]
@@ -1112,18 +1154,35 @@ def measure_crossroad_scene(spec, video, duration, caps, t_crash, log_fn=log, ra
             speeds, source = [(t_lo, v0), (t_hi, v0)], "crossroad speed estimate"
         s_ego = camera_geom.travel(speeds, t_v0)
         vx_at = camera_geom.vx_series(lane_rows, cam.vx)
+        vy_at = camera_geom.vy_series(lane_rows, cam.vy, vo=vo, frame_h=h)
         if raw_tracks is not None:
-            raw = {tid: [o for o in v_ if t_lo - 0.1 <= o["t"] <= t_hi + 0.1] for tid, v_ in raw_tracks.items()}
+            raw = {tid: [dict(o) for o in v_ if t_lo - 0.1 <= o["t"] <= t_hi + 0.1] for tid, v_ in raw_tracks.items()}
             raw = {tid: v_ for tid, v_ in raw.items() if v_}
         else:
             raw = vehicle_tracks.detect_tracks(video, t_lo, t_hi, lane_lines.WIDTH, crops_out=crops_map)
-        tracks = vehicle_tracks.to_road_tracks(raw, cam, s_ego, y_b, vx_at=vx_at, stitch=True, crops_map=crops_map)
+        depth_grade = None
+        try:
+            crop_d = lane_lines._video_crop(video)
+            kf_depths = depth_geom.extract_keyframe_depths(video, t_lo, t_hi, lane_lines.WIDTH, h, crop=crop_d)
+            if kf_depths:
+                n_ann = depth_geom.annotate_tracks_with_depth(raw, kf_depths)
+                depth_used = n_ann > 0
+                if depth_used:
+                    cnote += "; metric depth fused on %d observations (%d keyframes)" % (n_ann, len(kf_depths))
+                dg_info = depth_geom.estimate_road_grade_from_depths(kf_depths, cam, y_bottom=y_b)
+                if isinstance(dg_info, dict) and dg_info.get("hint") != "flat":
+                    depth_grade = float(dg_info["grade"])
+                    cnote += "; road grade %.1f%% (%s) from depth" % (depth_grade * 100.0, dg_info.get("hint"))
+        except Exception as de:
+            log_fn("metric depth skipped: %s" % de)
+        tracks = vehicle_tracks.to_road_tracks(raw, cam, s_ego, y_b, vx_at=vx_at, vy_at=vy_at, stitch=True, crops_map=crops_map)
         if not tracks:
             return None
         counts = ", ".join("%d %s" % (sum(1 for t in tracks if t["kind"] == k), k) for k in ("same", "oncoming", "parked", "crossing", "turning"))
         note = "%s; crossroad ego speed from %s; %d vehicle tracks (%s)" % (cnote, source, len(tracks), counts)
         return {"camera": cam.to_dict(), "speeds": [[round(t, 2), round(v, 2)] for t, v in speeds],
-                "speed_source": source, "tracks": tracks, "lane_samples": [], "t_v0": t_v0, "t_hi": t_hi, "note": note}
+                "speed_source": source, "tracks": tracks, "lane_samples": [], "t_v0": t_v0, "t_hi": t_hi, "note": note,
+                "depth_used": depth_used, "vo": vo}
     except Exception as e:
         log_fn("crossroad measured scene unavailable: %s" % e)
         return None
@@ -1558,11 +1617,71 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
         v_meas = None
         t_sim_ev = None
     else:
-        skip = set(vehicle_tracks.crash_tracks(tracks, float(t_crash), ego_involved=not third, color=color)) if t_crash is not None else set()
+        skip = set()
+        if c1 and c1.get("track_id") is not None and t_crash is not None:
+            mapped_c1 = by_raw.get(int(c1["track_id"]))
+            tr_c1_m = next((tr for tr in tracks if int(tr["id"]) == mapped_c1), None) if mapped_c1 is not None else None
+            if tr_c1_m is not None and float(tr_c1_m.get("first_t", 99.0)) <= float(t_crash) + 1.5 and float(tr_c1_m.get("last_t", -99.0)) >= float(t_crash) - 1.5:
+                skip.add(mapped_c1)
+        if not skip and t_crash is not None:
+            skip = set(vehicle_tracks.crash_tracks(tracks, float(t_crash), ego_involved=not third, color=color))
         tr_crash = next((tr for tr in tracks if tr["id"] in skip), None)
         lane_off = max(1, int(round(abs(tr_crash["d"][0]) * k_d / 3.5))) if (tr_crash and tr_crash.get("d")) else 1
         v_meas = float(np.median([abs(v) for v in tr_crash["v"]])) if (tr_crash and tr_crash.get("v")) else None
         t_sim_ev = None
+    # Rule 3: Always exclude grounded crash-actor track_ids (`c1`, `c2`) from replay so a crash actor is NEVER
+    # spawned a second time as a background replay vehicle. When `conv` already matched a different converging
+    # cut-in track (e.g. Video 1 split [77, 84] white sedan vs T60 white SUV), only also skip `c1.track_id` if
+    # it overlaps `tr_crash` near `t_impact` — never falsely exclude a distinct foreground car (T60 white SUV)!
+    tr_by_id_all = {int(tr["id"]): tr for tr in tracks}
+    for ca in (c1, c2):
+        if ca and ca.get("track_id") is not None:
+            mapped_c = by_raw.get(int(ca["track_id"]))
+            if mapped_c is not None and mapped_c not in skip:
+                if conv is None or t_crash is None:
+                    skip.add(mapped_c)
+                else:
+                    tr_mc = tr_by_id_all.get(mapped_c)
+                    t_imp = float(conv["t_impact"])
+                    if tr_mc is not None and tr_crash is not None:
+                        near_t = float(tr_mc.get("first_t", 99.0)) <= t_imp + 0.5 and float(tr_mc.get("last_t", -99.0)) >= t_imp - 0.5
+                        if near_t:
+                            p_mc = vehicle_tracks.position_at(tr_mc, t_imp)
+                            p_cr = vehicle_tracks.position_at(tr_crash, t_imp)
+                            if p_mc is not None and p_cr is not None and math.hypot(p_mc[0] - p_cr[0], p_mc[1] - p_cr[1]) < 5.0:
+                                skip.add(mapped_c)
+    # Also suppress any spatial+kinematic duplicate track overlapping a skipped crash track around `t_crash` (e.g. Video 3 T44/T61)
+    if t_crash is not None and skip:
+        t_lo_dup, t_hi_dup = float(t_crash) - 2.0, float(t_crash) + 1.0
+        for sid in list(skip):
+            tr_s = tr_by_id_all.get(sid)
+            if tr_s is None:
+                continue
+            for tr_o in tracks:
+                oid = int(tr_o["id"])
+                if oid in skip:
+                    continue
+                if (tr_o.get("kind") == "parked") != (tr_s.get("kind") == "parked"):
+                    continue
+                if not vehicle_tracks.classes_compatible(tr_s.get("type", "car"), tr_o.get("type", "car")):
+                    continue
+                ov_lo = max(float(tr_s.get("first_t", 0.0)), float(tr_o.get("first_t", 0.0)), t_lo_dup)
+                ov_hi = min(float(tr_s.get("last_t", 0.0)), float(tr_o.get("last_t", 0.0)), t_hi_dup)
+                if ov_hi - ov_lo < 0.3:
+                    continue
+                ts_d = [ov_lo + (ov_hi - ov_lo) * k / 4.0 for k in range(5)]
+                pairs_d = [(vehicle_tracks.position_at(tr_s, tc), vehicle_tracks.position_at(tr_o, tc)) for tc in ts_d]
+                pairs_d = [(a_, b_) for a_, b_ in pairs_d if a_ is not None and b_ is not None]
+                if len(pairs_d) >= 2:
+                    mds = float(np.median([abs(a_[0] - b_[0]) for a_, b_ in pairs_d]))
+                    mdd = float(np.median([abs(a_[1] - b_[1]) for a_, b_ in pairs_d]))
+                    dt_d = max(ov_hi - ov_lo, 0.2)
+                    vs_s = (pairs_d[-1][0][0] - pairs_d[0][0][0]) / dt_d
+                    vs_o = (pairs_d[-1][1][0] - pairs_d[0][1][0]) / dt_d
+                    vd_s = (pairs_d[-1][0][1] - pairs_d[0][0][1]) / dt_d
+                    vd_o = (pairs_d[-1][1][1] - pairs_d[0][1][1]) / dt_d
+                    if mds < 3.5 and mdd < 2.0 and abs(vs_s - vs_o) < 4.5 and abs(vd_s - vd_o) < 3.5:
+                        skip.add(oid)
     if not third and skip and c1 is not None and (c1.get("relation") == "beside" or c1.get("behavior") == "cutting_in"):
         sp_prof = spec["ego"].get("speed_profile")
         t_eval = t_sim_ev if (t_sim_ev is not None and 2.5 <= t_sim_ev <= 12.0) else T
@@ -1597,7 +1716,7 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
                         else:
                             # Impact shifted >=0.8 s to a different vehicle track: adopt the matched track's classified type
                             c1["type"] = tr_crash["type"]
-                    if not c1.get("color") and tr_crash.get("color") in COLORS:
+                    if tr_crash.get("color") in COLORS and (not same_tr or not c1.get("color")):
                         c1["color"] = "%d,%d,%d" % COLORS[tr_crash["color"]]
             if side_strike:
                 meas["side_strike"] = True
@@ -1624,15 +1743,78 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
     occ_skip_ids = set()
     keep_b_pre = []
     if is_crossroad:
-        # Preserve sightline-blocking occluder b-actors cleanly packed behind the stop line (with their
-        # fine-classified types & colors already synced) and exclude their track IDs from replay duplication.
+        # Preserve ONLY verified sightline-blocking occluder b-actors cleanly packed behind the stop line.
+        # Validate each candidate against calibrated `scene["tracks"]` so uncalibrated oncoming/crossing cars
+        # (e.g. Video 3 T53 oncoming at 45 km/h or T36 crossing at d=14 m) are NEVER falsely converted into
+        # stopped left-lane occluders, and also promote any real stopped/slow left-lane queue vehicle (e.g. Video 3
+        # T4 red SUV) that vehicle_tracker missed so the waiting queue is complete with realistic spacing.
         for a in spec.get("actors") or []:
-            if a["id"].startswith("b") and a.get("occluder"):
-                keep_b_pre.append(a)
-                if a.get("track_id") is not None:
-                    mapped = by_raw.get(int(a["track_id"]))
-                    if mapped is not None:
-                        occ_skip_ids.add(mapped)
+            if not (a["id"].startswith("b") and a.get("occluder")):
+                continue
+            mapped = by_raw.get(int(a["track_id"])) if a.get("track_id") is not None else None
+            if mapped is not None and mapped in tr_by_id_all:
+                mtr = tr_by_id_all[mapped]
+                v_arr_m = [abs(float(v_)) for v_ in (mtr.get("v") or [])]
+                v_med_m = float(np.median(v_arr_m)) if v_arr_m else 0.0
+                d_med_m = float(np.median(mtr["d"])) if mtr.get("d") else 0.0
+                if mtr.get("kind") in ("oncoming", "crossing") or v_med_m > 8.0 or abs(d_med_m) > 10.0:
+                    continue
+                # Sync distance and color to the calibrated track so we never match against stale uncalibrated z
+                # (which previously let b1 at uncalibrated 24 m swallow distinct neighbor T4 red SUV at 22.5 m).
+                if mtr.get("z"):
+                    a["distance_m"] = round(max(float(mtr["z"][0]), 2.0), 1)
+                if mtr.get("color") in COLORS:
+                    a["color"] = "%d,%d,%d" % COLORS[mtr["color"]]
+                occ_skip_ids.add(mapped)
+            keep_b_pre.append(a)
+            # Only run proximity duplicate suppression for unmapped occluders; mapped occluders already have
+            # their exact calibrated track ID in `occ_skip_ids` and must not swallow distinct queued neighbors.
+            if mapped is None:
+                a_dist = float(a.get("distance_m") or 12.0)
+                for tr_l in tracks:
+                    tid_l = int(tr_l["id"])
+                    if tid_l in skip or tid_l in occ_skip_ids or not tr_l.get("d"):
+                        continue
+                    d_l = float(np.median(tr_l["d"]))
+                    z_l = float(tr_l["z"][0]) if tr_l.get("z") else float(tr_l["s"][0])
+                    v_l = float(np.median([abs(float(v_)) for v_ in (tr_l.get("v") or [0.0])]))
+                    same_side = (d_l >= 0.8 and d_l <= 6.5) if a.get("lane") == "left" else (d_l <= -0.8 and d_l >= -6.5)
+                    if same_side and v_l < 3.5 and abs(z_l - a_dist) <= 2.5:
+                        occ_skip_ids.add(tid_l)
+        # Promote any remaining verified stopped/crawling left-lane queue vehicles from calibrated tracks
+        # (e.g. Video 3 T4 red SUV, T1 gray hatchback) into the stop-line occluder queue rather than dropping them.
+        if keep_b_pre:
+            used_bids = {a["id"] for a in keep_b_pre}
+            next_bi = 1
+            for tr_q in tracks:
+                tid_q = int(tr_q["id"])
+                if tid_q in skip or tid_q in occ_skip_ids or not tr_q.get("d") or tr_q.get("kind") in ("oncoming", "crossing"):
+                    continue
+                if float(tr_q.get("first_t", 99.0)) > t_v0 + 1.5:
+                    continue
+                d_q = float(np.median(tr_q["d"]))
+                z0_q = float(tr_q["z"][0]) if tr_q.get("z") else float(tr_q["s"][0])
+                v_q = float(np.median([abs(float(v_)) for v_ in (tr_q.get("v") or [0.0])]))
+                if 1.2 <= d_q <= 7.5 and 2.0 <= z0_q <= 38.0 and v_q <= 4.0:
+                    while ("b%d" % next_bi) in used_bids:
+                        next_bi += 1
+                    bid_q = "b%d" % next_bi
+                    used_bids.add(bid_q)
+                    keep_b_pre.append({
+                        "id": bid_q,
+                        "type": tr_q.get("type") or "car",
+                        "relation": "ahead",
+                        "lane": "left",
+                        "distance_m": round(z0_q, 1),
+                        "speed_kmh": 0.0,
+                        "behavior": "stopped",
+                        "color": "%d,%d,%d" % COLORS[tr_q["color"]] if tr_q.get("color") in COLORS else None,
+                        "occluder": True,
+                        "track_id": tid_q,
+                    })
+                    occ_skip_ids.add(tid_q)
+            # Order front-to-back (closest to stop line first) so scene_builder packs the queue tightly from stop line back
+            keep_b_pre.sort(key=lambda a_: -float(a_.get("distance_m") or 0.0))
     elif spec["ego"].get("behavior") == "stopped":
         # Stopped ego (e.g. Video 2 gap-crossing LTAP): preserve the stopped lead car directly ahead in ego's
         # own lane so the crossing vehicle threads cleanly between ego (back car) and the stopped car ahead.
@@ -1645,8 +1827,15 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             mapped = by_raw.get(int(a["track_id"])) if a.get("track_id") is not None else None
             if not is_stopped_lead and mapped is not None and mapped in tr_by_id:
                 mtr = tr_by_id[mapped]
-                s_span_m = (max(mtr["s"]) - min(mtr["s"])) if mtr.get("s") else 99.0
-                if mtr.get("kind") == "parked" or s_span_m < 3.0:
+                s_arr = [float(v) for v in (mtr.get("s") or [])]
+                v_arr = [abs(float(v)) for v in (mtr.get("v") or [])]
+                s_span_m = (max(s_arr) - min(s_arr)) if s_arr else 99.0
+                s_iqr_m = float(np.percentile(s_arr, 90.0) - np.percentile(s_arr, 10.0)) if len(s_arr) >= 4 else s_span_m
+                s_net_m = abs(s_arr[-1] - s_arr[0]) if len(s_arr) >= 2 else s_span_m
+                v_med = float(np.median(v_arr)) if v_arr else 99.0
+                if (mtr.get("kind") == "parked" or s_span_m < 3.0
+                        or (s_iqr_m < 3.8 and s_net_m < 4.5)
+                        or (v_med < 2.2 and s_net_m < 5.0)):
                     a["behavior"] = "stopped"
                     a["speed_kmh"] = 0.0
                     is_stopped_lead = True
@@ -1663,10 +1852,18 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             for tr in tracks:
                 if tr["id"] in skip or not tr.get("s") or not tr.get("d"):
                     continue
-                s_span_m = max(tr["s"]) - min(tr["s"])
+                s_arr = [float(v) for v in tr["s"]]
+                v_arr = [abs(float(v)) for v in (tr.get("v") or [])]
+                s_span_m = max(s_arr) - min(s_arr)
+                s_iqr_m = float(np.percentile(s_arr, 90.0) - np.percentile(s_arr, 10.0)) if len(s_arr) >= 4 else s_span_m
+                s_net_m = abs(s_arr[-1] - s_arr[0]) if len(s_arr) >= 2 else s_span_m
+                v_med = float(np.median(v_arr)) if v_arr else 99.0
                 d_med_m = abs(float(np.median(tr["d"])))
                 z_med_m = float(np.median(tr["z"])) if tr.get("z") else float(np.median(tr["s"]))
-                if d_med_m < 1.8 and 5.0 <= z_med_m <= 25.0 and s_span_m < 3.0:
+                stopped_tr = (tr.get("kind") == "parked" or s_span_m < 3.0
+                              or (s_iqr_m < 3.8 and s_net_m < 4.5)
+                              or (v_med < 2.2 and s_net_m < 5.0))
+                if d_med_m < 1.8 and 5.0 <= z_med_m <= 25.0 and stopped_tr:
                     b_lead = {
                         "id": "b1",
                         "type": tr.get("type") or "car",
@@ -1739,6 +1936,12 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             r_item["type_confidence"] = round(float(tr["type_confidence"]), 3)
         if tr.get("orientation"):
             r_item["orientation"] = tr["orientation"]
+        if tr.get("orientation_yaw_deg") is not None:
+            r_item["orientation_yaw_deg"] = tr["orientation_yaw_deg"]
+        if isinstance(tr.get("signals"), dict):
+            s_tr = tr["signals"]
+            b_at = round(float(s_tr["brake_at_s"]) - t_v0, 2) if s_tr.get("brake_at_s") is not None else None
+            r_item["signals"] = {"brake_at_s": b_at, "turn_signal": s_tr.get("turn_signal")}
         rep.append(r_item)
     spec["replay"] = rep
     keep_b = list(keep_b_pre)
@@ -1775,8 +1978,8 @@ def add_lane_profile(spec, video, duration, t_crash=None, samples=None, step=0.5
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}
     ego_hit_moving = (ev_m.get("type") == "collision" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
-    # For ego-involved collisions, cap BEV/track accumulation shortly after impact so post-crash shoulder swerving
-    # and hard braking neither corrupt the lane count (spurious 3->2 drop) nor spawn crawling post-crash vehicles.
+    # Keep tracking up to +2.5 s past t_crash so converging_cutin_track sees the full impact window even if coarse
+    # t_crash is slightly early, while capping BEV lane accumulation at +1.2 s so post-crash swerves don't distort lanes.
     post_pad = 1.5 if ego_hit_moving else 5.0
     t_lo, t_hi = max(t_v0 - 0.5, 0.0), min(max(duration - 0.1, 0.0), t_v0 + T + post_pad)
     if samples is None:
@@ -2222,6 +2425,12 @@ def phase1(video, out, spec_path=None, fps=None, assume_crash=True, reuse=False,
             )
         except Exception as e:
             log("full-video YOLO+BoT-SORT tracking unavailable (%s): falling back to model-only crash scan" % e)
+        finally:
+            # Release DirectML GPU session before llama-server.exe starts Vulkan inference (avoids GPU queue contention)
+            try:
+                vehicle_tracks.release_model()
+            except Exception:
+                pass
         t_stages["yolo_track"] = time.time() - ts_py
 
         if not llm_backend.ensure_server():
@@ -2336,6 +2545,11 @@ def phase1(video, out, spec_path=None, fps=None, assume_crash=True, reuse=False,
                 yellow_left = road_probes.yellow_centerline_left(video, dur, t_crash=t_crash)
             yellow_px = road_probes.yellow_line_left_score(video, dur, t_crash=t_crash)
             curve_dir_cached = (summary or {}).get("curve")
+            if isinstance(summary, dict):
+                # Rule 4: Only keep road-geometry/traffic-signal fields (never decorative biome/roadside_features).
+                for rk in ("road_grade", "traffic_light_ego"):
+                    if summary.get(rk):
+                        spec["road"][rk] = summary[rk]
             t_stages["road_probes"] = time.time() - ts
 
             # Step 5: Slice active window from the single full-video BoT-SORT tracking pass
@@ -2411,6 +2625,8 @@ def phase1(video, out, spec_path=None, fps=None, assume_crash=True, reuse=False,
             reconcile_traffic(spec)
             env_est = road_probes.estimate_environment(video, dur)
             if env_est:
+                if isinstance(summary, dict) and summary.get("sun_direction"):
+                    env_est["sun_direction"] = summary["sun_direction"]
                 spec["environment"] = env_est
                 spec.setdefault("notes", []).append("environment from frames: %s, %s" % (env_est["time_of_day"], env_est["weather"]))
             scene = None
@@ -2444,9 +2660,20 @@ def phase1(video, out, spec_path=None, fps=None, assume_crash=True, reuse=False,
                     apply_ego_speed(spec, scene)
                     from_map = lane_profile_from_map(spec, scene, video, dur)
                     lane_w_sc = next((x["lane_w"] for x in (scene.get("lane_samples") or []) if x.get("lane_w")), 3.5)
+                    if 2.9 <= float(lane_w_sc) <= 4.0 and abs(float(lane_w_sc) - 3.5) >= 0.15:
+                        spec["road"]["lane_width_m"] = round(float(lane_w_sc), 2)
                     reconcile_one_way(spec, yellow_left=yellow_left, tracks=scene.get("tracks"), lane_w=lane_w_sc, yellow_px=yellow_px)
                     if scene.get("tracks"):
                         crash_skip_ids = apply_replay(spec, scene, t_crash) or []
+                    if not spec["road"].get("elevation_profile") and (scene.get("vo") or scene.get("depth_grade") is not None):
+                        from agents import visual_odometry
+                        sp_vo = [v for _, v in (scene.get("speeds") or [])]
+                        ep_vo = visual_odometry.elevation_profile_from_vo(
+                            scene.get("vo"), sp_vo, road_grade_hint=spec["road"].get("road_grade", "flat"),
+                            depth_grade=scene.get("depth_grade"),
+                        )
+                        if ep_vo:
+                            spec["road"]["elevation_profile"] = ep_vo
                 t_stages["measured_scene"] = time.time() - ts
                 if not from_map:                       # no tracker / lane model: lane count from the per-window detector
                     ts = time.time()
@@ -2822,8 +3049,11 @@ def main():
     ap.add_argument("--max-iter", type=int, default=8)
     ap.add_argument("--reuse", action="store_true", help="reuse frame descriptions and scores already in the output folder")
     ap.add_argument("--save-track-video", action="store_true", help="render annotated dashcam_tracked.mp4 with vehicle types, IDs, and BEV radar")
-    ap.add_argument("--yolo-model", default=None, help="override YOLO detector weights path (default models/yolo/yolo26n.pt)")
-    ap.add_argument("--track-fps", type=float, default=10.0, help="multi-vehicle dashcam tracking frame rate (default 10.0)")
+    ap.add_argument("--yolo-model", default=None, help="override YOLO detector weights path (default yolo26s-seg.pt if cached, else yolo26n.pt)")
+    ap.add_argument("--track-fps", type=float, default=15.0, help="multi-vehicle dashcam tracking frame rate (default 15.0)")
+    ap.add_argument("--no-depth", action="store_true", help="disable Depth Anything V2 metric depth fusion")
+    ap.add_argument("--bg-physics", choices=("hybrid", "kinematic", "idm"), default="hybrid",
+                    help="background traffic physics mode in CARLA: hybrid (kinematic + IDM handover on hazard), kinematic, or idm")
     ap.add_argument("--no-classify-all", action="store_true", help="skip per-track VLM vehicle-type classification (fast YOLO+3D geometry only)")
     ap.add_argument("--barrier-style", choices=("auto", "jersey", "guardrail", "none"), default="auto",
                     help="override roadside barrier style in CARLA: auto (from video), jersey, guardrail, or none")
@@ -2860,6 +3090,10 @@ def main():
     a = ap.parse_args()
     if a.barrier_style and a.barrier_style != "auto":
         os.environ["AS_BARRIER_STYLE"] = a.barrier_style
+    if a.no_depth:
+        os.environ["AS_NO_DEPTH"] = "1"
+    if a.bg_physics:
+        os.environ["AS_BG_PHYSICS"] = a.bg_physics
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     want_variants = bool(a.timing_variants or a.road_variants or a.vary_weather or a.weather_variants)
     man_fn = os.path.join(a.out, "variants_manifest.json")

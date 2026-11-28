@@ -31,24 +31,41 @@ BEV_RES = 0.1                   # m per top-view pixel
 
 
 class Camera:
-    def __init__(self, w, h, f, vx, vy, height_m):
+    def __init__(self, w, h, f, vx, vy, height_m, k1=0.0):
         self.w, self.h, self.f, self.vx, self.vy, self.H = int(w), int(h), float(f), float(vx), float(vy), float(height_m)
+        self.k1 = float(k1 or 0.0)
 
     def to_dict(self):
-        return {"w": self.w, "h": self.h, "f": round(self.f, 2), "vx": round(self.vx, 2), "vy": round(self.vy, 2),
-                "H": round(self.H, 3)}
+        d = {"w": self.w, "h": self.h, "f": round(self.f, 2), "vx": round(self.vx, 2), "vy": round(self.vy, 2),
+             "H": round(self.H, 3)}
+        if abs(self.k1) > 1e-5:
+            d["k1"] = round(self.k1, 5)
+        return d
 
     @classmethod
     def from_dict(cls, d):
-        return cls(d["w"], d["h"], d["f"], d["vx"], d["vy"], d["H"])
+        return cls(d["w"], d["h"], d["f"], d["vx"], d["vy"], d["H"], k1=d.get("k1", 0.0))
+
+    def undistort_pixel(self, u, v):
+        """Apply radial barrel-distortion correction `k1` around the principal point (vx, vy)."""
+        if abs(self.k1) <= 1e-6:
+            return float(u), float(v)
+        cx, cy = 0.5 * self.w, 0.5 * self.h
+        scale = max(float(self.f), 0.5 * self.w, 1.0)
+        xn = (float(u) - cx) / scale
+        yn = (float(v) - cy) / scale
+        r2 = min(xn * xn + yn * yn, 1.5)
+        fac = max(0.70, min(1.35, 1.0 + self.k1 * r2))
+        return cx + xn * fac * scale, cy + yn * fac * scale
 
     def ground_from_pixel(self, u, v, min_dv=2.0):
         """(X right, Z ahead) in m of the ground point seen at pixel (u, v), or None above (or too near) the horizon."""
-        dv = float(v) - self.vy
+        uu, vv = self.undistort_pixel(u, v)
+        dv = vv - self.vy
         if dv < min_dv:
             return None
         z = self.f * self.H / dv
-        return (float(u) - self.vx) * z / self.f, z
+        return (uu - self.vx) * z / self.f, z
 
     def pixel_from_ground(self, x, z):
         """Pixel (u, v) where the ground point (X right, Z ahead) is seen, or None behind the camera."""
@@ -168,6 +185,56 @@ def vx_series(lane_rows, default):
         near = [x for tt, x in pts if abs(tt - t) <= 1.0]
         return float(np.median(near)) if near else default
     return vx
+
+
+def vy_series(lane_rows, default_vy, vo=None, frame_h=None):
+    """Per-frame pitch-stabilized horizon row `vy(t)` combining lane vanishing-point vertical trend
+    with high-pass visual-odometry pitch deviations (`dvy_norm`), cancelling braking nose-dive and road bumps."""
+    pts = sorted((float(r["t"]), float(r["vp"][1])) for r in (lane_rows or []) if r.get("vp"))
+    vo_ts = np.asarray((vo or {}).get("t") or [], dtype=float)
+    vo_dvy = np.asarray((vo or {}).get("dvy_norm") or [], dtype=float)
+    h_px = float(frame_h or 540.0)
+    max_shift = 0.06 * h_px
+
+    def vy(t):
+        t = float(t)
+        base = float(default_vy)
+        if pts:
+            near = [y for tt, y in pts if abs(tt - t) <= 1.2]
+            if len(near) >= 2:
+                med_y = float(np.median(near))
+                # Gently track low-frequency horizon drift while rejecting outliers
+                if abs(med_y - default_vy) <= max_shift:
+                    base = 0.65 * default_vy + 0.35 * med_y
+        if len(vo_ts) >= 2 and len(vo_ts) == len(vo_dvy):
+            if vo_ts[0] - 0.5 <= t <= vo_ts[-1] + 0.5:
+                d_norm = float(np.interp(t, vo_ts, vo_dvy))
+                base += max(-max_shift, min(max_shift, d_norm * h_px))
+        return max(default_vy - max_shift, min(default_vy + max_shift, base))
+
+    return vy
+
+
+def estimate_radial_k1(lane_rows, frame_hw):
+    """Estimate mild wide-angle barrel distortion coefficient `k1` in `[-0.18, 0.02]` from outer lane ratios
+    (or `0.0` when lane widths stay uniform across image rows)."""
+    ratios_far, ratios_near = [], []
+    for r in (lane_rows or []):
+        rt = r.get("ratio")
+        if rt is None or not (1.5 <= float(rt) <= 5.5):
+            continue
+        vp = r.get("vp")
+        if vp and frame_hw and len(frame_hw) >= 2:
+            # Wide-angle barrel distortion inflates apparent lane width near frame edges (larger ratio near bottom)
+            if float(vp[1]) > 0.45 * float(frame_hw[0]):
+                ratios_near.append(float(rt))
+            else:
+                ratios_far.append(float(rt))
+    if len(ratios_far) >= 3 and len(ratios_near) >= 3:
+        diff = (float(np.median(ratios_near)) - float(np.median(ratios_far))) / max(float(np.median(ratios_far)), 1.0)
+        if abs(diff) > 0.06:
+            return round(max(-0.16, min(0.02, -0.35 * diff)), 4)
+    return 0.0
 
 
 # ----------------------------------------------------------------------------------------- focal length from dashed lines

@@ -68,11 +68,12 @@ def _avg_choice(video, times, question, letters, think=False):
     return {k: v / used for k, v in acc.items()}
 
 
-def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, width=768):
+def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, width=640):
     """Single batched `/v1/systemone` multi-question probe over `n` pre-crash frames.
-    Reads road lanes, intersection, edges, one-way, curve, highway/urban class, yellow centerline,
-    and per-lane traffic bins in ONE forward pass per frame (~3 s total vs ~300+ s sequentially).
-    Returns dict {'roads', 'edges', 'traffic', 'curve', 'yellow_left', 'highway'} or None."""
+    Reads road geometry (lanes, intersection, edges, one-way, curve, highway/urban class, yellow centerline,
+    road grade, traffic light state), per-lane traffic bins, and sun direction in ONE forward pass per frame.
+    Returns dict {'roads', 'edges', 'traffic', 'curve', 'yellow_left', 'highway',
+    'road_grade', 'traffic_light_ego', 'sun_direction'} or None."""
     try:
         dur = max(float(duration), 0.5)
         hi = min(dur, max(float(t_crash) + 1.5, 4.0)) if (t1 is None and t_crash is not None) else (dur if t1 is None else float(t1))
@@ -152,22 +153,62 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
                 "instructions": "How many oncoming vehicles are driving toward the camera in opposite-direction lanes (choose A if none)?",
                 "criteria": BIN_CRITERIA,
             },
+            "road_grade": {
+                "type": "choice",
+                "instructions": "Looking along the road ahead, what is its vertical slope or elevation profile?",
+                "criteria": {
+                    "A": "flat and level road",
+                    "B": "climbing uphill",
+                    "C": "descending downhill",
+                    "D": "elevated overpass, bridge, or climbing highway ramp",
+                },
+            },
+            "traffic_light_ego": {
+                "type": "choice",
+                "instructions": "If there is a traffic light facing the ego vehicle ahead, what color is lit?",
+                "criteria": {
+                    "A": "green light",
+                    "B": "yellow or amber light",
+                    "C": "red light",
+                    "D": "no visible traffic light facing ego",
+                },
+            },
+            "sun_direction": {
+                "type": "choice",
+                "instructions": "Where is the main sunlight or illumination coming from?",
+                "criteria": {
+                    "A": "high bright midday sun (short shadows)",
+                    "B": "low sun directly ahead or behind (long forward/back shadows)",
+                    "C": "sun from the left or right side (diagonal shadows across road)",
+                    "D": "overcast cloudy sky, dusk, or night (diffuse/dark lighting)",
+                },
+            },
         }
+
+        static_keys = {"road_grade", "traffic_light_ego", "sun_direction"}
+        core_questions = {k: v for k, v in questions.items() if k not in static_keys}
+        static_idxs = {0, len(times) // 2, max(0, len(times) - 1)}
 
         acc_lanes = {k: 0.0 for k in "ABCDEF"}
         acc_er = {k: 0.0 for k in "ABCD"}
         acc_el = {k: 0.0 for k in "ABCDE"}
         acc_curv = {k: 0.0 for k in "ABC"}
+        acc_grade = {k: 0.0 for k in "ABCD"}
+        acc_tl = {k: 0.0 for k in "ABCD"}
+        acc_sun = {k: 0.0 for k in "ABCD"}
         acc_bins = {k: {b: 0.0 for b in BIN_LETTERS} for k in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")}
         acc_cross = acc_onc = acc_yel = acc_hw = 0.0
         used = 0
         used_pre = 0
-        for t in times:
+        used_static = 0
+        for idx_t, t in enumerate(times):
             fr = video_events.grab_frames(video, [t], width=width)
             if not fr:
                 continue
+            ask_static = idx_t in static_idxs
+            q_frame = questions if ask_static else core_questions
             ans = llm_backend.decide(
-                questions, images=fr,
+                q_frame, images=fr,
                 state="A front dashcam frame from the ego vehicle (the camera car).",
             )
             if not ans:
@@ -180,6 +221,14 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
                 acc_el[k] += float((ans.get("edge_left") or {}).get(k, 0.0))
             for k in acc_curv:
                 acc_curv[k] += float((ans.get("curve") or {}).get(k, 0.0))
+            if ask_static:
+                for k in acc_grade:
+                    acc_grade[k] += float((ans.get("road_grade") or {}).get(k, 0.0))
+                for k in acc_tl:
+                    acc_tl[k] += float((ans.get("traffic_light_ego") or {}).get(k, 0.0))
+                for k in acc_sun:
+                    acc_sun[k] += float((ans.get("sun_direction") or {}).get(k, 0.0))
+                used_static += 1
             acc_cross += float(ans.get("intersection", 0.0))
             acc_onc += float(ans.get("oncoming", 0.0))
             acc_yel += float(ans.get("yellow_left", 0.0))
@@ -199,6 +248,10 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
         r_p = {k: v / used for k, v in acc_er.items()}
         l_p = {k: v / used for k, v in acc_el.items()}
         c_p = {k: v / used for k, v in acc_curv.items()}
+        ns = max(used_static, 1)
+        grade_p = {k: v / ns for k, v in acc_grade.items()}
+        tl_p = {k: v / ns for k, v in acc_tl.items()}
+        sun_p = {k: v / ns for k, v in acc_sun.items()}
 
         def pick(p, names):
             k = max(p, key=p.get)
@@ -230,6 +283,13 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
         for lane in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming"):
             p = {b: acc_bins[lane][b] / max(used_pre, 1) for b in BIN_LETTERS}
             traffic[lane] = 0 if p["A"] > 0.5 else int(round(sum(BIN_COUNTS[i] * p[l] for i, l in enumerate(BIN_LETTERS))))
+
+        grade_map = {"A": "flat", "B": "uphill", "C": "downhill", "D": "overpass_ramp"}
+        tl_map = {"A": "green", "B": "yellow", "C": "red", "D": "none"}
+        sun_map = {"A": "high_noon", "B": "front_low", "C": "side", "D": "overcast_night"}
+        best_g = max(grade_p, key=grade_p.get)
+        best_tl = max(tl_p, key=tl_p.get)
+        best_s = max(sun_p, key=sun_p.get)
         return {
             "roads": {
                 "lanes": n_lanes,
@@ -241,6 +301,9 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
             "curve": CURVE_KEYS[max(c_p, key=c_p.get)],
             "yellow_left": round(acc_yel / used, 3),
             "highway": round(acc_hw / used, 3),
+            "road_grade": grade_map[best_g] if grade_p[best_g] >= 0.45 else "flat",
+            "traffic_light_ego": tl_map[best_tl] if tl_p[best_tl] >= 0.40 else "none",
+            "sun_direction": sun_map[best_s] if sun_p[best_s] >= MIN_CHOICE_PROB else "high_noon",
         }
     except Exception:
         return None
@@ -386,14 +449,24 @@ def yellow_line_left_score(video, duration, t_crash=None, n=8):
 
 
 def pick_crash_candidates(scores, k=3, min_gap_s=1.0):
-    """The k strongest smoothed windows that are at least min_gap_s apart (ties: strongest raw score, then earliest)."""
+    """The k strongest center-weighted smoothed windows that are at least min_gap_s apart
+    (ties: strongest raw score, then earliest). Uses a [0.2, 0.6, 0.2] kernel rather than a flat
+    boxcar so a low-scoring valley between two peaks can never outscore and suppress the true peak."""
     if not scores:
         return []
+    n = len(scores)
     sm = []
-    for i in range(len(scores)):
-        w = [scores[j]["score"] for j in range(max(i - 1, 0), min(i + 2, len(scores)))]
-        sm.append(sum(w) / len(w))
-    order = sorted(range(len(scores)), key=lambda i: (-sm[i], -scores[i]["score"], scores[i]["t"]))
+    for i in range(n):
+        w_sum = 0.6 * float(scores[i]["score"])
+        w_den = 0.6
+        if i - 1 >= 0:
+            w_sum += 0.2 * float(scores[i - 1]["score"])
+            w_den += 0.2
+        if i + 1 < n:
+            w_sum += 0.2 * float(scores[i + 1]["score"])
+            w_den += 0.2
+        sm.append(w_sum / w_den)
+    order = sorted(range(n), key=lambda i: (-sm[i], -scores[i]["score"], scores[i]["t"]))
     picked = []
     for i in order:
         t = float(scores[i]["t"])

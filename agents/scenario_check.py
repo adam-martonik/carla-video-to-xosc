@@ -105,17 +105,43 @@ def evaluate(expect, result):
         elif d is None or d > thr:
             reasons.append("no near miss: closest approach %s m, limit %.1f m" % (d, thr))
         t_first = t_first if t_first is not None else float(expect.get("time_s", 0.0))
-    # nothing else may be hit by the pair (or by the ego car) until 1.5 s after the event
+    # nothing else may be hit by the pair (or by the ego car) until 1.5 s after the event,
+    # AND no two non-expected vehicles may collide or ghost-overlap at any time (Rule 2).
     watch = set(actors) | {"v1"}
+    expected_pair = {a, b} if typ == "collision" else set()
     t_ref = t_first if t_first is not None else float("inf")
     for e in events:
-        if e.get("actor") in watch and e.get("other_actor") not in (a, b) and e.get("t_sim", 0.0) <= t_ref + 1.5:
+        act_e = e.get("actor")
+        oth_e = e.get("other_actor")
+        if act_e in watch and oth_e not in (a, b) and e.get("t_sim", 0.0) <= t_ref + 1.5:
             if e.get("other") == "static.road":
                 iv = e.get("impulse_vec") or [0.0, 0.0, 0.0]
                 if (t_first is not None and e.get("t_sim", 0.0) >= t_first) or (len(iv) >= 3 and abs(iv[2]) >= math.hypot(iv[0], iv[1])):
                     continue
             kind = "scenery" if not _is_actor_hit(e) else "another road user"
-            reasons.append("scenery: %s hit %s (%s) at %.1f s" % (e.get("actor"), kind, e.get("other"), e.get("t_sim", 0.0)))
+            reasons.append("scenery: %s hit %s (%s) at %.1f s" % (act_e, kind, e.get("other"), e.get("t_sim", 0.0)))
+            break
+    # Check unintended collisions between ANY non-expected vehicle pair across the simulation
+    for e in events:
+        if not _is_actor_hit(e):
+            continue
+        act_e = e.get("actor")
+        oth_e = e.get("other_actor")
+        if not act_e or not oth_e or not str(oth_e).startswith("v"):
+            continue
+        if {act_e, oth_e} == expected_pair:
+            continue
+        if act_e in watch and e.get("t_sim", 0.0) <= t_ref + 1.5:
+            continue  # already reported above
+        reasons.append("unintended collision: %s hit %s at %.1f s" % (act_e, oth_e, e.get("t_sim", 0.0)))
+        break
+    # Check kinematic ghosting / severe non-expected vehicle overlap (< 2.0 m 3D center-to-center)
+    for pair_key, dist_m in (result.get("min_pair_dist_m") or {}).items():
+        if dist_m is None or float(dist_m) >= 2.0:
+            continue
+        parts_p = str(pair_key).split("-")
+        if len(parts_p) == 2 and set(parts_p) != expected_pair:
+            reasons.append("unintended overlap: %s came within %.2f m" % (pair_key, float(dist_m)))
             break
     return not reasons, detail
 
@@ -201,16 +227,38 @@ MAX_REPLAY_DROPS = 4      # reruns per variant that take out replayed vehicles i
 
 
 def replay_in_the_way(plan, expect, result):
-    """Replayed vehicles (plan agents with "replay") that the ego car or a crash vehicle hit before the expected event: they
-    come from the video, but the crash comes first. [vehicle ids]."""
+    """Replayed vehicles (plan agents with "replay") involved in any unintended collision (with ego/crash actors
+    before the event OR between non-expected vehicles) or severe kinematic overlap (< 2.0 m). [vehicle ids]."""
     watch = set(expect.get("actors", [])) | {"v1"}
+    expected_pair = set(expect.get("actors", [])[:2]) if expect.get("type") == "collision" and len(expect.get("actors", [])) >= 2 else set()
     t_ref = float(expect.get("time_s", 1e9)) + float(expect.get("window_s", 1.5))
+    pa = plan.get("agents") or {}
     out = []
     for e in result.get("events", []):
+        act = e.get("actor")
         o = e.get("other_actor")
-        if e.get("actor") in watch and o not in watch and (plan["agents"].get(o) or {}).get("replay") and e.get("t_sim", 0.0) <= t_ref:
+        if {act, o} == expected_pair:
+            continue
+        if act in watch and o not in watch and (pa.get(o) or {}).get("replay") and e.get("t_sim", 0.0) <= t_ref:
             if o not in out:
                 out.append(o)
+        elif act not in watch and o and str(o).startswith("v"):
+            # Unintended collision involving a background replay vehicle: drop the higher-id replay vehicle
+            rep_cands = [x for x in (o, act) if x not in watch and (pa.get(x) or {}).get("replay")]
+            if rep_cands:
+                pick = max(rep_cands, key=lambda vid: int(vid[1:]) if vid[1:].isdigit() else 0)
+                if pick not in out:
+                    out.append(pick)
+    for pair_key, dist_m in (result.get("min_pair_dist_m") or {}).items():
+        if dist_m is None or float(dist_m) >= 2.0:
+            continue
+        parts_p = str(pair_key).split("-")
+        if len(parts_p) == 2 and set(parts_p) != expected_pair:
+            rep_cands = [x for x in parts_p if x not in watch and (pa.get(x) or {}).get("replay")]
+            if rep_cands:
+                pick = max(rep_cands, key=lambda vid: int(vid[1:]) if vid[1:].isdigit() else 0)
+                if pick not in out:
+                    out.append(pick)
     return out
 
 

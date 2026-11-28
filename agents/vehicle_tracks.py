@@ -38,16 +38,21 @@ from agents.vehicle_types import (
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEIGHTS_SEG = os.path.join(ROOT, "models", "yolo", "yolo26s-seg.pt")
+WEIGHTS_SEG_ONNX = os.path.join(ROOT, "models", "yolo", "yolo26s-seg.onnx")
+WEIGHTS_SEG_URL = "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26s-seg.pt"
 WEIGHTS = os.path.join(ROOT, "models", "yolo", "yolo26n.pt")
+_DEFAULT_WEIGHTS = WEIGHTS
 WEIGHTS_URL = "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt"
 BOTSORT_CFG = os.path.join(ROOT, "models", "yolo", "dashcam_botsort.yaml")
+BOTSORT_FAST_CFG = os.path.join(ROOT, "models", "yolo", "dashcam_botsort_fast.yaml")
 
 # Vehicle COCO IDs (bus=5 kept distinct from truck=7!)
 COCO = {1: "bike", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 COCO_ALL = {0: "pedestrian", **COCO}
 
 HALF_LEN = VEHICLE_HALF_LEN
-TRACK_FPS = 10.0
+TRACK_FPS = 15.0              # exact stride=2 on 30 fps dashcams (50% denser than 10 fps with uniform dt)
 MIN_OBS = 4
 SIDE_VIEW_AR = 1.9            # width / height of a box above which the vehicle is seen from the side (crossing)
 MAX_TRACK_Z_M = 100.0
@@ -81,20 +86,66 @@ def _download_weights(url=WEIGHTS_URL, dest=WEIGHTS, timeout=60):
 
 
 def _resolve_weights_path(model_path=None):
-    """Resolve YOLO weights path from explicit arg, AS_YOLO_MODEL env var, or default yolo26n.pt."""
+    """Resolve YOLO weights path from explicit arg, AS_YOLO_MODEL env var, monkeypatched WEIGHTS,
+    cached yolo26s-seg.pt, or default yolo26n.pt."""
     chosen = model_path or os.environ.get("AS_YOLO_MODEL", "").strip()
     if chosen:
         if os.path.isabs(chosen) or os.path.exists(chosen):
             return chosen
-        cand = os.path.join(ROOT, "models", "yolo", chosen)
-        return cand
+        return os.path.join(ROOT, "models", "yolo", chosen)
+    if WEIGHTS != _DEFAULT_WEIGHTS:
+        return WEIGHTS
+    if os.path.exists(WEIGHTS_SEG):
+        return WEIGHTS_SEG
     return WEIGHTS
+
+
+def _has_directml():
+    try:
+        import onnxruntime as ort
+        return "DmlExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        return False
+
+
+class _DirectMLOrtContext:
+    """Temporarily inject DmlExecutionProvider into onnxruntime.InferenceSession while Ultralytics builds its predictor."""
+    def __init__(self, enabled=True):
+        self.enabled = bool(enabled and _has_directml())
+        self._orig = None
+        self._ort = None
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        import onnxruntime as ort
+        self._ort = ort
+        self._orig = ort.InferenceSession
+        orig = self._orig
+
+        def _dml_sess(path_or_bytes, sess_options=None, providers=None, **kw):
+            return orig(
+                path_or_bytes, sess_options=sess_options,
+                providers=["DmlExecutionProvider", "CPUExecutionProvider"], **kw,
+            )
+
+        ort.InferenceSession = _dml_sess
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._ort is not None and self._orig is not None:
+            self._ort.InferenceSession = self._orig
+        return False
 
 
 def _yolo(model_path=None):
     wpath = _resolve_weights_path(model_path)
-    use_onnx = os.environ.get("AS_YOLO_ONNX", "0").strip() == "1"
-    cache_key = (wpath, use_onnx)
+    onnx_env = os.environ.get("AS_YOLO_ONNX", "auto").strip().lower()
+    want_dml_onnx = (
+        onnx_env == "1"
+        or (onnx_env == "auto" and _has_directml() and os.path.exists(os.path.splitext(wpath)[0] + ".onnx"))
+    )
+    cache_key = (wpath, want_dml_onnx)
     if cache_key not in _MODEL:
         from ultralytics import YOLO
         if not os.path.exists(wpath):
@@ -106,24 +157,35 @@ def _yolo(model_path=None):
             else:
                 # Let Ultralytics resolve/download named standard weights (e.g. yolo26s.pt)
                 wpath = os.path.basename(wpath)
-        model = YOLO(wpath)
-        if use_onnx and str(wpath).endswith(".pt"):
+        model = None
+        if want_dml_onnx and str(wpath).endswith(".pt"):
             onnx_path = os.path.splitext(wpath)[0] + ".onnx"
-            if not os.path.exists(onnx_path):
+            if not os.path.exists(onnx_path) and onnx_env == "1":
                 try:
-                    exported = model.export(format="onnx", imgsz=int(os.environ.get("AS_YOLO_IMGSZ", "960")), dynamic=True)
+                    exported = YOLO(wpath).export(format="onnx", imgsz=640, opset=17, simplify=False)
                     if exported and os.path.exists(str(exported)):
                         onnx_path = str(exported)
                 except Exception:
                     onnx_path = None
             if onnx_path and os.path.exists(onnx_path):
-                model = YOLO(onnx_path)
+                task = "segment" if "-seg" in os.path.basename(onnx_path).lower() else "detect"
+                model = YOLO(onnx_path, task=task)
+        if model is None:
+            model = YOLO(wpath)
         _MODEL[cache_key] = model
     return _MODEL[cache_key]
 
 
-def _resolve_tracker_cfg(tracker=None):
-    """Pick tracker YAML: dashcam_botsort.yaml by default, overridable via arg or AS_TRACKER env var."""
+def release_model():
+    """Drop cached YOLO / ONNX Runtime DirectML sessions to free GPU memory before llama-server runs."""
+    import gc
+    _MODEL.clear()
+    gc.collect()
+
+
+def _resolve_tracker_cfg(tracker=None, is_onnx=False):
+    """Pick tracker YAML: dashcam_botsort.yaml by default (or dashcam_botsort_fast.yaml on ONNX backends),
+    overridable via arg or AS_TRACKER env var."""
     t_arg = (tracker or os.environ.get("AS_TRACKER", "")).strip()
     if t_arg:
         if t_arg == "bytetrack":
@@ -131,8 +193,10 @@ def _resolve_tracker_cfg(tracker=None):
         if t_arg == "botsort":
             return BOTSORT_CFG if os.path.exists(BOTSORT_CFG) else "botsort.yaml"
         return t_arg
+    if is_onnx and os.path.exists(BOTSORT_FAST_CFG):
+        return BOTSORT_FAST_CFG
     if os.environ.get("AS_TRACKER_REID", "1").strip() == "0":
-        return "botsort.yaml"
+        return BOTSORT_FAST_CFG if os.path.exists(BOTSORT_FAST_CFG) else "botsort.yaml"
     return BOTSORT_CFG if os.path.exists(BOTSORT_CFG) else "botsort.yaml"
 
 
@@ -337,9 +401,11 @@ def detect_tracks(path, t0, t1, width, fps_track=TRACK_FPS, conf=0.18, tracker=N
     from agents import lane_lines
     crop = lane_lines._video_crop(path)
     model = _yolo(model_path=model_path)
-    tracker_cfg = _resolve_tracker_cfg(tracker)
+    is_onnx = str(getattr(model, "model_name", "") or "").lower().endswith(".onnx")
+    tracker_cfg = _resolve_tracker_cfg(tracker, is_onnx=is_onnx)
     classes = list(COCO_ALL if include_pedestrians else COCO)
-    imgsz = int(os.environ.get("AS_YOLO_IMGSZ", str(max(640, min(960, int(width))))))
+    default_imgsz = 640 if is_onnx else max(640, min(960, int(width)))
+    imgsz = int(os.environ.get("AS_YOLO_IMGSZ", str(default_imgsz)))
     cap = cv2.VideoCapture(path)
     tracks = {}
     ana_w, ana_h = int(width), int(round(width * 9 / 16))
@@ -362,26 +428,31 @@ def detect_tracks(path, t0, t1, width, fps_track=TRACK_FPS, conf=0.18, tracker=N
                 ana_w = int(width)
                 fr = cv2.resize(fr_full, (ana_w, ana_h))
                 try:
-                    res = model.track(
-                        fr, persist=not reset, tracker=tracker_cfg, classes=classes,
-                        conf=conf, agnostic_nms=True, verbose=False, imgsz=imgsz,
-                    )
+                    with _DirectMLOrtContext(enabled=bool(is_onnx and reset)):
+                        res = model.track(
+                            fr, persist=not reset, tracker=tracker_cfg, classes=classes,
+                            conf=conf, agnostic_nms=True, verbose=False, imgsz=imgsz,
+                        )
                 except Exception:
                     # Graceful fallback if custom botsort ReID fails on an exotic environment
                     tracker_cfg = "botsort.yaml" if tracker_cfg != "botsort.yaml" else "bytetrack.yaml"
-                    res = model.track(
-                        fr, persist=not reset, tracker=tracker_cfg, classes=classes,
-                        conf=conf, agnostic_nms=True, verbose=False, imgsz=imgsz,
-                    )
+                    with _DirectMLOrtContext(enabled=bool(is_onnx)):
+                        res = model.track(
+                            fr, persist=not reset, tracker=tracker_cfg, classes=classes,
+                            conf=conf, agnostic_nms=True, verbose=False, imgsz=imgsz,
+                        )
                 reset = False
                 b = res[0].boxes
+                masks_obj = getattr(res[0], "masks", None)
+                mask_xys = getattr(masks_obj, "xy", None) if masks_obj is not None else None
                 if b is not None and b.id is not None:
+                    from agents import vehicle_signals
                     t_cur = round(i / fps, 3)
                     xyxys = b.xyxy.cpu().numpy() if hasattr(b.xyxy, "cpu") else b.xyxy.numpy()
                     tids = (b.id.cpu().numpy() if hasattr(b.id, "cpu") else b.id.numpy()).astype(int)
                     clss = (b.cls.cpu().numpy() if hasattr(b.cls, "cpu") else b.cls.numpy()).astype(int)
                     confs = b.conf.cpu().numpy() if hasattr(b.conf, "cpu") else b.conf.numpy()
-                    for box, tid, c, p in zip(xyxys, tids, clss, confs):
+                    for det_i, (box, tid, c, p) in enumerate(zip(xyxys, tids, clss, confs)):
                         box_f = [round(float(v), 1) for v in box]
                         obs_item = {
                             "t": t_cur,
@@ -390,6 +461,17 @@ def detect_tracks(path, t0, t1, width, fps_track=TRACK_FPS, conf=0.18, tracker=N
                             "conf": round(float(p), 3),
                             "color": box_color(fr, box_f),
                         }
+                        if mask_xys is not None and det_i < len(mask_xys):
+                            poly_raw = mask_xys[det_i]
+                            if poly_raw is not None and len(poly_raw) >= 3:
+                                step_m = max(1, len(poly_raw) // 16)
+                                poly_s = [[round(float(pt[0]), 1), round(float(pt[1]), 1)] for pt in poly_raw[::step_m][:18]]
+                                obs_item["mask"] = poly_s
+                                ys_m = [pt[1] for pt in poly_raw]
+                                obs_item["v_mask"] = round(float(np.percentile(ys_m, 97.0)), 1)
+                        lf = vehicle_signals.measure_taillight_features(fr, box_f)
+                        if lf is not None:
+                            obs_item["lights"] = list(lf)
                         feat = box_appearance_feat(fr, box_f)
                         if feat is not None:
                             obs_item["feat"] = feat
@@ -479,13 +561,16 @@ def elevation_ratio(cam, box, vtype, y_bottom=None, z_range=(8.0, 45.0)):
     return g[1] / z_size
 
 
-def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at=None, s_ego=None, max_z=MAX_TRACK_Z_M):
+def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at=None, s_ego=None,
+                               max_z=MAX_TRACK_Z_M, vy_at=None, depth_scale=1.0):
     """Two-pass calibrated projection for a track's observations:
-      Pass 1: clean ground-contact points establish empirical physical height/width anchors (k_h, k_w).
-      Pass 2: hood-clipped / close-range boxes fall back to scale-anchored size depth with higher meas_std.
-    Returns (pts_list, ratios, phys_height_m, phys_width_m) where each entry in pts_list is a dict:
-      {"t", "s", "d", "X", "Z", "meas_std", "clipped", "box", "conf"}.
+      Pass 1: clean ground-contact points establish empirical physical height/width anchors (k_h, k_w)
+              using per-frame stabilized vanishing point `(vx(t), vy(t))` and instance mask wheel bottom when present.
+      Pass 2: fuses metric monocular depth (`z_depth`, when annotated by `depth_geom`) with ground-plane depth
+              via inverse-variance weighting, and handles hood-clipped boxes via metric depth or scale-anchored size.
+    Returns (pts_list, ratios, phys_height_m, phys_width_m).
     """
+    from agents import depth_geom
     cam_local = copy.copy(cam)
     ct = canonical_type(vtype, "car")
     h_prior = float(spec_for(ct)["height_m"])
@@ -493,20 +578,31 @@ def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at
     clean_hits = {}
     y_lim = (y_bottom - 2) if y_bottom is not None else (cam_local.h - 4)
 
+    def _refined_box(o_):
+        bx = list(o_["box"])
+        vm = o_.get("v_mask")
+        if vm is not None:
+            bh_ = max(bx[3] - bx[1], 1.0)
+            if bx[3] - 0.16 * bh_ <= float(vm) <= bx[3] + 2.0:
+                bx[3] = float(vm)
+        return bx
+
     for idx, o in enumerate(obs):
         if vx_at is not None:
             cam_local.vx = vx_at(o["t"])
-        r = elevation_ratio(cam_local, o["box"], ct, y_bottom)
+        if vy_at is not None:
+            cam_local.vy = vy_at(o["t"])
+        bx = _refined_box(o)
+        r = elevation_ratio(cam_local, bx, ct, y_bottom)
         if r is not None:
             ratios.append(r)
-        g = ground_point(cam_local, o["box"], ct, y_bottom)
+        g = ground_point(cam_local, bx, ct, y_bottom)
         if g is not None and 2.0 <= g[1] <= max_z:
             clean_hits[idx] = (g[0], g[1], cam_local.vx)
-            x1, y1, x2, y2 = o["box"]
+            x1, y1, x2, y2 = bx
             bw, bh = x2 - x1, y2 - y1
             unclipped = (x1 >= 4.0 and x2 <= cam_local.w - 4.0 and y1 >= 4.0 and y2 < y_lim)
             if unclipped and 4.0 <= g[1] <= 55.0 and bh >= 14.0 and bw >= 14.0:
-                # Use raw ground-contact depth (before half-length offset) for exact height/width calibration
                 g_raw = cam_local.ground_from_pixel(0.5 * (x1 + x2), y2)
                 if g_raw is not None and 4.0 <= g_raw[1] <= 55.0:
                     kh_vals.append(g_raw[1] * bh / max(cam_local.f, 1.0))
@@ -521,21 +617,50 @@ def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at
     for idx, o in enumerate(obs):
         if vx_at is not None:
             cam_local.vx = vx_at(o["t"])
+        if vy_at is not None:
+            cam_local.vy = vy_at(o["t"])
+        bx = _refined_box(o)
+        z_d_raw = o.get("z_depth")
+        z_d_iqr = o.get("z_depth_iqr", 1.0)
+        side = (bx[2] - bx[0]) / max(bx[3] - bx[1], 1.0) >= SIDE_VIEW_AR
+        extra = 0.9 if side else HALF_LEN.get(ct, 2.4)
+        z_d_ctr = (float(z_d_raw) * float(depth_scale) + extra) if z_d_raw is not None else None
+
         if idx in clean_hits:
             X, Z, _ = clean_hits[idx]
             clipped = False
-            m_std = max(0.45, 0.03 * Z)
+            if z_d_ctr is not None:
+                Z_new, m_std = depth_geom.fuse_depth(Z, float(z_d_raw) + extra / max(float(depth_scale), 0.1),
+                                                     scale=depth_scale, z_depth_iqr=z_d_iqr, ground_clipped=False)
+                if Z_new is not None and 2.0 <= Z_new <= max_z:
+                    X = X * (Z_new / max(Z, 0.5))
+                    Z = Z_new
+            else:
+                m_std = max(0.45, 0.03 * Z)
         else:
-            # Allow close-range hood-clipped continuation only when we have a scale anchor OR box is large/close
-            bw, bh = o["box"][2] - o["box"][0], o["box"][3] - o["box"][1]
-            if h_anchor is None and bw < 0.16 * cam_local.w and bh < 0.14 * cam_local.h:
+            bw, bh = bx[2] - bx[0], bx[3] - bx[1]
+            if h_anchor is None and z_d_ctr is None and bw < 0.16 * cam_local.w and bh < 0.14 * cam_local.h:
                 continue
-            gf = ground_point_with_fallback(cam_local, o["box"], ct, y_bottom=y_bottom,
+            gf = ground_point_with_fallback(cam_local, bx, ct, y_bottom=y_bottom,
                                             h_anchor=h_anchor, w_anchor=w_anchor)
-            if gf is None or not (2.0 <= gf[1] <= max_z):
+            if gf is not None and 2.0 <= gf[1] <= max_z:
+                X, Z, clipped = gf
+                if z_d_ctr is not None and 2.0 <= z_d_ctr <= max_z:
+                    Z_new, m_std = depth_geom.fuse_depth(Z, float(z_d_raw) + extra / max(float(depth_scale), 0.1),
+                                                         scale=depth_scale, z_depth_iqr=z_d_iqr, ground_clipped=True)
+                    if Z_new is not None:
+                        X = X * (Z_new / max(Z, 0.5))
+                        Z = Z_new
+                else:
+                    m_std = max(1.6, 0.10 * Z)
+            elif z_d_ctr is not None and 2.0 <= z_d_ctr <= max_z:
+                xc_u, _ = cam_local.undistort_pixel(0.5 * (bx[0] + bx[2]), bx[3])
+                Z = z_d_ctr
+                X = ((xc_u - cam_local.vx) / max(cam_local.f, 1.0)) * Z
+                clipped = True
+                m_std = max(1.1, 0.12 * Z)
+            else:
                 continue
-            X, Z, clipped = gf
-            m_std = max(1.6, 0.10 * Z)
         se = float(s_ego(o["t"])) if s_ego is not None else 0.0
         off = float(curve.offset(se, Z)) if curve is not None else 0.0
         pts.append({
@@ -618,7 +743,7 @@ def split_id_switches(obs, pts, frame_w=960.0):
         unclipped_pair = (not p0.get("clipped")) and (not p1.get("clipped"))
         dist_3d = math.hypot(ds, dd)
         is_switch = (
-            (same_border and dd >= 0.90 and vd >= 8.0 and dZ >= 1.0 and bh_ratio <= 0.78)
+            (same_border and dd >= 0.85 and vd >= 5.0 and dZ >= 0.9 and bh_ratio <= 0.78)
             or (unclipped_pair and dd >= 1.25 and vd >= 11.0 and dZ >= 1.4 and bh_ratio <= 0.74)
             or (unclipped_pair and dist_3d >= 5.0 and (dist_3d / dt) >= 55.0 and bh_ratio <= 0.72)
         )
@@ -639,7 +764,7 @@ def split_id_switches(obs, pts, frame_w=960.0):
     return segs if segs else [(obs, pts)]
 
 
-def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
+def stitch_tracklets(tracklets, max_gap_s=3.0, max_rounds=3, frame_w=960.0):
     """Merge fragmented tracklets across brief occlusions using 3D kinematic extrapolation +
     appearance cosine similarity + class compatibility, solved globally with Hungarian assignment.
 
@@ -651,6 +776,7 @@ def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
         return list(tracklets)
     from scipy.optimize import linear_sum_assignment
 
+    fw = max(float(frame_w or 960.0), 1.0)
     items = [dict(tr) for tr in tracklets]
     for _ in range(max_rounds):
         n = len(items)
@@ -661,6 +787,8 @@ def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
         cost = np.full((n, n), BIG, dtype=float)
         for i in range(n):
             ea, ta = eps[i], items[i]
+            sg_a = set(ta.get("split_groups") or ())
+            pa_last = ta["pts"][-1] if ta.get("pts") else None
             for j in range(n):
                 if i == j:
                     continue
@@ -668,8 +796,25 @@ def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
                 dt = eb["t0"] - ea["t1"]
                 if not (0.04 <= dt <= max_gap_s):
                     continue
+                # Never re-merge two segments that `split_id_switches()` explicitly separated
+                sg_b = set(tb.get("split_groups") or ())
+                if sg_a and sg_b and (sg_a & sg_b):
+                    continue
                 if not classes_compatible(ta["vtype"], tb["vtype"]):
                     continue
+                # Never glue a foreground car exiting the left/right border onto a smaller car emerging behind it
+                pb_first = tb["pts"][0] if tb.get("pts") else None
+                if pa_last is not None and pb_first is not None and dt <= 0.8:
+                    ba, bb = pa_last.get("box"), pb_first.get("box")
+                    if ba and bb:
+                        same_b = (float(ba[0]) <= 10.0 and float(bb[0]) <= 10.0) or (
+                            float(ba[2]) >= fw - 10.0 and float(bb[2]) >= fw - 10.0
+                        )
+                        bh_a = max(float(ba[3]) - float(ba[1]), 1.0)
+                        bh_b = max(float(bb[3]) - float(bb[1]), 1.0)
+                        dZ_ab = float(pb_first.get("Z", 0.0)) - float(pa_last.get("Z", 0.0))
+                        if same_b and (bh_b / bh_a) <= 0.78 and dZ_ab >= 0.8:
+                            continue
                 # Extrapolate both tracklets to midpoint of the occlusion gap (clamping noisy lateral velocity)
                 half = 0.5 * dt
                 vd_a = max(-3.5, min(3.5, ea["vd1"]))
@@ -686,16 +831,19 @@ def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
                 dd_err = max(dd_mid, 0.5 * (dd_fwd + dd_bwd))
                 dv_s = abs(ea["vs1"] - eb["vs0"])
                 dv_d = abs(ea["vd1"] - eb["vd0"])
+                app_d = _cosine_dist(ta.get("feat"), tb.get("feat"))
+                if app_d is not None and app_d > 0.48:
+                    continue
+                # Allow realistic lane change behind a brief occluder when appearance strongly matches
+                strong_app = (app_d is not None and app_d <= 0.36 and (ea["vs1"] * eb["vs0"] >= -2.0))
                 gate_s = max(5.5, 5.0 + 4.0 * dt)
-                gate_d = min(2.0, 1.2 + 0.65 * dt)
+                gate_d = min(4.2, 1.5 + 1.4 * dt) if strong_app else min(2.0, 1.2 + 0.65 * dt)
+                raw_d_lim = min(4.4, 1.8 + 1.4 * dt) if strong_app else min(2.6, 1.4 + 0.9 * dt)
                 dv_s_gate = max(4.5, 3.5 * dt + 1.5)
-                if ds_err > gate_s or dd_err > gate_d or abs(eb["d0"] - ea["d1"]) > min(2.6, 1.4 + 0.9 * dt):
+                if ds_err > gate_s or dd_err > gate_d or abs(eb["d0"] - ea["d1"]) > raw_d_lim:
                     continue
                 # Allow realistic braking/acceleration during brief occlusions; reject lane-swap speed teleports
                 if (ea["vs1"] * eb["vs0"] < -16.0) or dv_s > dv_s_gate or dv_d > 5.5:
-                    continue
-                app_d = _cosine_dist(ta.get("feat"), tb.get("feat"))
-                if app_d is not None and app_d > 0.48:
                     continue
                 app_term = (0.25 * app_d) if app_d is not None else 0.08
                 c = (0.34 * (ds_err / gate_s) + 0.34 * (dd_err / gate_d)
@@ -732,12 +880,14 @@ def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
             merged_pts = list(base["pts"])
             merged_ids = list(base.get("raw_ids") or [base["id"]])
             merged_crops = list(base.get("crops") or [])
+            merged_sg = set(base.get("split_groups") or ())
             for idx_c in chain[1:]:
                 other = items[idx_c]
                 merged_obs.extend(other["obs"])
                 merged_pts.extend(other["pts"])
                 merged_ids.extend(other.get("raw_ids") or [other["id"]])
                 merged_crops.extend(other.get("crops") or [])
+                merged_sg.update(other.get("split_groups") or ())
             merged_obs.sort(key=lambda o: o["t"])
             merged_pts.sort(key=lambda p: p["t"])
             # Deduplicate identical timestamps if any
@@ -748,6 +898,8 @@ def stitch_tracklets(tracklets, max_gap_s=2.5, max_rounds=3):
             base["obs"] = merged_obs
             base["pts"] = dedup_pts
             base["raw_ids"] = sorted(set(merged_ids))
+            if merged_sg:
+                base["split_groups"] = sorted(merged_sg)
             base["feat"] = _median_feat(merged_obs)
             if merged_crops:
                 merged_crops.sort(key=lambda c_: c_.get("key", (0, 0.0)), reverse=True)
@@ -815,15 +967,31 @@ def classify(t, s, d, v_ego):
 
 
 def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, vx_at=None,
-                   stitch=True, crops_map=None, max_z=MAX_TRACK_Z_M):
+                   stitch=True, crops_map=None, max_z=MAX_TRACK_Z_M, vy_at=None):
     """Raw tracks -> smoothed, stitched road-coordinate track dicts.
 
     Preserves all legacy keys (`id`, `type`, `color`, `kind`, `t`, `s`, `z`, `d`, `v`, `first_t`,
     `last_t`, `n_obs`, `elev_ratio`) and enriches each track with `raw_ids`, `v_s`, `v_d`, `heading`,
-    `phys_height_m`, `phys_width_m`, `coco_counts`, `type_confidence`, and per-frame `frames`.
+    `phys_height_m`, `phys_width_m`, `coco_counts`, `type_confidence`, `signals`, and per-frame `frames`.
     """
-    from agents import traj_smoothing
+    from agents import depth_geom, traj_smoothing, vehicle_signals
     cam_base = copy.copy(cam)
+    # Calibrate global metric-depth scale factor against clean mid-range pinhole anchors if z_depth is present
+    anchor_pairs = []
+    cam_probe = copy.copy(cam_base)
+    for obs in (raw or {}).values():
+        for o in obs:
+            if o.get("z_depth") is None:
+                continue
+            if vx_at is not None:
+                cam_probe.vx = vx_at(o["t"])
+            if vy_at is not None:
+                cam_probe.vy = vy_at(o["t"])
+            g_a = cam_probe.ground_from_pixel(0.5 * (o["box"][0] + o["box"][2]), o.get("v_mask") or o["box"][3])
+            if g_a is not None and 5.0 <= g_a[1] <= 38.0:
+                anchor_pairs.append((float(o["z_depth"]), float(g_a[1])))
+    depth_scale = depth_geom.calibrate_depth_scale(anchor_pairs)
+
     tracklets = []
     min_pre = min(2, int(min_obs)) if stitch else int(min_obs)
     next_tid = max([int(k) for k in (raw or {})] + [0]) + 1
@@ -833,7 +1001,8 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
         types = [COCO_TO_VTYPE.get(int(o.get("cls", 2)), "car") for o in obs]
         vtype = max(set(types), key=types.count)
         pts, ratios, phys_h, phys_w = project_track_observations(
-            obs, cam_base, vtype, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego, max_z=max_z,
+            obs, cam_base, vtype, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego,
+            max_z=max_z, vy_at=vy_at, depth_scale=depth_scale,
         )
         if len(pts) < min_pre:
             continue
@@ -844,7 +1013,8 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
                 seg_types = [COCO_TO_VTYPE.get(int(o.get("cls", 2)), vtype) for o in seg_obs]
                 seg_vt = max(set(seg_types), key=seg_types.count)
                 seg_pts, seg_ratios, seg_ph, seg_pw = project_track_observations(
-                    seg_obs, cam_base, seg_vt, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego, max_z=max_z,
+                    seg_obs, cam_base, seg_vt, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego,
+                    max_z=max_z, vy_at=vy_at, depth_scale=depth_scale,
                 )
                 if len(seg_pts) < min_pre:
                     continue
@@ -862,7 +1032,9 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
                 seg_crops = orig_crops
             tr_item = {
                 "id": seg_tid,
-                "raw_ids": [int(tid)],
+                # Keep raw_ids disjoint across split segments so two distinct tracks never claim the same raw ID
+                "raw_ids": [seg_tid] if (len(segs) > 1 and seg_idx > 0) else [int(tid)],
+                "split_groups": [int(tid)] if len(segs) > 1 else [],
                 "vtype": seg_vt,
                 "obs": seg_obs,
                 "pts": seg_pts,
@@ -876,7 +1048,7 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
             tracklets.append(tr_item)
 
     if stitch and len(tracklets) >= 2:
-        tracklets = stitch_tracklets(tracklets)
+        tracklets = stitch_tracklets(tracklets, frame_w=cam_base.w)
 
     out = []
     for tl in tracklets:
@@ -888,7 +1060,8 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
         # Re-aggregate ratios and physical sizes cleanly if tracklets were stitched
         if len(tl["raw_ids"]) > 1:
             pts, ratios, phys_h, phys_w = project_track_observations(
-                obs, cam_base, vtype, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego, max_z=max_z,
+                obs, cam_base, vtype, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego,
+                max_z=max_z, vy_at=vy_at, depth_scale=depth_scale,
             )
             if len(pts) < min_obs:
                 continue
@@ -956,6 +1129,7 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
             "phys_height_m": phys_h,
             "phys_width_m": phys_w,
             "coco_counts": coco_counts,
+            "signals": vehicle_signals.summarize_track_lights(obs),
             "frames": [
                 {
                     "t": round(p["t"], 3),
@@ -975,8 +1149,232 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
             merged_c = tl.get("crops")
             if merged_c:
                 crops_map[int(tl["id"])] = merged_c
+        if tl.get("feat") is not None:
+            entry["_feat"] = tl["feat"]
         out.append(entry)
+    out = deduplicate_tracks(out, frame_w=cam_base.w, frame_h=cam_base.h)
+    for entry in out:
+        entry.pop("_feat", None)
     return out
+
+
+def _box_iou_2d(b1, b2):
+    """2D IoU between `[x1, y1, x2, y2]` boxes."""
+    ix1, iy1 = max(float(b1[0]), float(b2[0])), max(float(b1[1]), float(b2[1]))
+    ix2, iy2 = min(float(b1[2]), float(b2[2])), min(float(b1[3]), float(b2[3]))
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    a1 = max(0.0, float(b1[2]) - float(b1[0])) * max(0.0, float(b1[3]) - float(b1[1]))
+    a2 = max(0.0, float(b2[2]) - float(b2[0])) * max(0.0, float(b2[3]) - float(b2[1]))
+    return inter / max(a1 + a2 - inter, 1e-6)
+
+
+def _merge_two_tracks(a, b):
+    """Concatenate chronologically-disjoint tracks `a` (earlier) and `b` (later) into one track dict."""
+    merged = dict(a)
+    # Keep track `a` points before `b["first_t"]`, then `b` points
+    t_cut = float(b["t"][0]) if b.get("t") else float(b.get("first_t", 0.0))
+    keep_idx = [k for k, t_ in enumerate(a.get("t") or []) if float(t_) < t_cut - 1e-4]
+    for key in ("t", "s", "z", "d", "v", "v_s", "v_d", "heading"):
+        va = a.get(key) or []
+        vb = b.get(key) or []
+        if va or vb:
+            merged[key] = [va[k] for k in keep_idx if k < len(va)] + list(vb)
+    fa = [f for f in (a.get("frames") or []) if float(f.get("t", 0.0)) < t_cut - 1e-4]
+    fb = list(b.get("frames") or [])
+    merged["frames"] = fa + fb
+    merged["first_t"] = round(float(merged["t"][0]), 2) if merged.get("t") else a.get("first_t")
+    merged["last_t"] = round(float(merged["t"][-1]), 2) if merged.get("t") else b.get("last_t")
+    merged["n_obs"] = int(a.get("n_obs", 0)) + int(b.get("n_obs", 0))
+    merged["raw_ids"] = sorted(set((a.get("raw_ids") or [a["id"]]) + (b.get("raw_ids") or [b["id"]])))
+    if not merged.get("color") and b.get("color"):
+        merged["color"] = b["color"]
+    return merged
+
+
+def deduplicate_tracks(tracks, frame_w=960.0, frame_h=540.0):
+    """Rule 3 (SCENARIO_RULES.md): Prevent creating extra/duplicate cars from:
+    1. Temporally overlapping spatial or 2D-IoU double detections of the same physical vehicle.
+    2. A vehicle exiting behind/beside the dashcam FOV (near camera bottom/side border), changing lanes
+       behind the camera, and re-entering the FOV under a new tracker ID."""
+    if not tracks or len(tracks) < 2:
+        return list(tracks or [])
+
+    items = [dict(tr) for tr in tracks]
+
+    # Pass 1: Temporally overlapping spatial / 2D-IoU duplicates (keep richer track, absorb raw_ids)
+    # Sort descending by quality so higher-quality tracks survive and absorb weaker duplicates
+    order = sorted(
+        range(len(items)),
+        key=lambda i: (-(items[i].get("n_obs") or len(items[i].get("t") or [])),
+                       -(float(items[i].get("last_t", 0.0)) - float(items[i].get("first_t", 0.0))),
+                       int(items[i]["id"])),
+    )
+    dropped = set()
+    for oi in range(len(order)):
+        ia = order[oi]
+        if ia in dropped:
+            continue
+        ta = items[ia]
+        ta_t0, ta_t1 = float(ta.get("first_t", 0.0)), float(ta.get("last_t", 0.0))
+        for oj in range(oi + 1, len(order)):
+            ib = order[oj]
+            if ib in dropped:
+                continue
+            tb = items[ib]
+            tb_t0, tb_t1 = float(tb.get("first_t", 0.0)), float(tb.get("last_t", 0.0))
+            ov_lo, ov_hi = max(ta_t0, tb_t0), min(ta_t1, tb_t1)
+            t_ov = ov_hi - ov_lo
+            if t_ov <= 0.05:
+                continue
+            min_dur = max(min(ta_t1 - ta_t0, tb_t1 - tb_t0), 0.1)
+            if t_ov < 0.4 * min_dur and t_ov < 0.6:
+                continue
+            n_samp = max(2, int(round(t_ov / 0.2)) + 1)
+            ts_c = [ov_lo + t_ov * k / (n_samp - 1) for k in range(n_samp)]
+            ds_diffs, dd_diffs = [], []
+            for tc in ts_c:
+                pa, pb = position_at(ta, tc), position_at(tb, tc)
+                if pa is not None and pb is not None:
+                    ds_diffs.append(abs(pa[0] - pb[0]))
+                    dd_diffs.append(abs(pa[1] - pb[1]))
+            if not ds_diffs:
+                continue
+            med_ds = float(np.median(ds_diffs))
+            med_dd = float(np.median(dd_diffs))
+            fa = ta.get("frames") or []
+            fb = tb.get("frames") or []
+            ious = []
+            if fa and fb and med_ds < 8.0 and med_dd < 3.5:
+                for f_b in fb:
+                    tb_f = float(f_b.get("t", -99.0))
+                    if ov_lo - 0.1 <= tb_f <= ov_hi + 0.1 and f_b.get("box"):
+                        best_a = min(fa, key=lambda f_a: abs(float(f_a.get("t", -99.0)) - tb_f), default=None)
+                        if best_a and abs(float(best_a.get("t", -99.0)) - tb_f) <= 0.12 and best_a.get("box"):
+                            ious.append(_box_iou_2d(best_a["box"], f_b["box"]))
+            med_iou = float(np.median(ious)) if ious else None
+            # When 2D image boxes exist for both simultaneous tracks, two visibly separate bumper-to-bumper
+            # vehicles in a waiting queue (med_iou < 0.25, e.g. Video 3 T1 & T3) must NOT be merged as duplicates.
+            if len(ious) >= 2:
+                is_dup = (med_ds < 3.5 and med_dd < 2.0 and med_iou >= 0.25) or (
+                    classes_compatible(ta.get("type", "car"), tb.get("type", "car"))
+                    and med_ds < 8.0 and med_dd < 3.5 and med_iou >= 0.45
+                )
+            else:
+                is_dup = (med_ds < 3.5 and med_dd < 2.0)
+            if is_dup:
+                ta["raw_ids"] = sorted(set((ta.get("raw_ids") or [ta["id"]]) + (tb.get("raw_ids") or [tb["id"]])))
+                dropped.add(ib)
+
+    items = [items[i] for i in range(len(items)) if i not in dropped]
+
+    # Pass 2: Behind-camera exit & lane-change re-entry duplicate suppression.
+    # If Track A leaves near the bottom/side border of the camera (Z <= 9 m or border-clipped) and Track B
+    # emerges shortly after (0.15..4.0 s) on the same carriageway with matching class, consistent speed,
+    # plausible behind-camera lane change (<= 6.5 m), and compatible appearance/color, merge B into A.
+    def _near_camera_edge(tr, at_end=True):
+        zs = tr.get("z") or []
+        frames = tr.get("frames") or []
+        z_val = float(zs[-1] if at_end else zs[0]) if zs else 99.0
+        if z_val <= 9.0:
+            return True
+        if frames:
+            fr = frames[-1] if at_end else frames[0]
+            bx = fr.get("box")
+            z_fr = float(fr.get("Z", z_val))
+            if fr.get("clipped") and z_fr <= 15.0:
+                return True
+            if bx and z_fr <= 14.0 and (
+                float(bx[0]) <= 14.0 or float(bx[2]) >= float(frame_w) - 14.0 or float(bx[3]) >= float(frame_h) - 18.0
+            ):
+                return True
+        return False
+
+    def _end_vs(tr, at_end=True):
+        vs = tr.get("v_s") or []
+        if vs:
+            sl = vs[-4:] if at_end else vs[:4]
+            return float(np.median(sl))
+        ts_ = tr.get("t") or []
+        ss_ = tr.get("s") or []
+        if len(ts_) >= 2:
+            if at_end:
+                return (float(ss_[-1]) - float(ss_[-2])) / max(float(ts_[-1]) - float(ts_[-2]), 0.1)
+            return (float(ss_[1]) - float(ss_[0])) / max(float(ts_[1]) - float(ts_[0]), 0.1)
+        return 0.0
+
+    changed = True
+    while changed and len(items) >= 2:
+        changed = False
+        items.sort(key=lambda x: (float(x.get("first_t", 0.0)), int(x["id"])))
+        best_pair = None
+        for i in range(len(items)):
+            ta = items[i]
+            if ta.get("kind") not in ("same", "turning") or not _near_camera_edge(ta, at_end=True):
+                continue
+            va_end = _end_vs(ta, at_end=True)
+            for j in range(len(items)):
+                if i == j:
+                    continue
+                tb = items[j]
+                if tb.get("kind") not in ("same", "turning"):
+                    continue
+                dt_gap = float(tb.get("first_t", 0.0)) - float(ta.get("last_t", 0.0))
+                if not (0.15 <= dt_gap <= 4.0):
+                    continue
+                if not _near_camera_edge(tb, at_end=False):
+                    continue
+                # Never merge a foreground car exiting a left/right border with a smaller car immediately emerging behind it
+                fa_l = (ta.get("frames") or [])[-1:]
+                fb_f = (tb.get("frames") or [])[:1]
+                if dt_gap <= 0.8 and fa_l and fb_f and fa_l[0].get("box") and fb_f[0].get("box"):
+                    ba_d, bb_d = fa_l[0]["box"], fb_f[0]["box"]
+                    same_b_d = (float(ba_d[0]) <= 10.0 and float(bb_d[0]) <= 10.0) or (
+                        float(ba_d[2]) >= float(frame_w) - 10.0 and float(bb_d[2]) >= float(frame_w) - 10.0
+                    )
+                    bh_ad = max(float(ba_d[3]) - float(ba_d[1]), 1.0)
+                    bh_bd = max(float(bb_d[3]) - float(bb_d[1]), 1.0)
+                    dZ_d = float(fb_f[0].get("Z", 0.0)) - float(fa_l[0].get("Z", 0.0))
+                    if same_b_d and (bh_bd / bh_ad) <= 0.78 and dZ_d >= 0.8:
+                        continue
+                if not classes_compatible(ta.get("type", "car"), tb.get("type", "car")):
+                    continue
+                vb_start = _end_vs(tb, at_end=False)
+                if va_end * vb_start < -4.0:
+                    continue
+                if abs(va_end - vb_start) > max(6.5, 4.0 + 2.0 * dt_gap):
+                    continue
+                if not ta.get("s") or not tb.get("s") or not ta.get("d") or not tb.get("d"):
+                    continue
+                s_pred = float(ta["s"][-1]) + 0.5 * (va_end + vb_start) * dt_gap
+                ds_err = abs(s_pred - float(tb["s"][0]))
+                dd_gap = abs(float(tb["d"][0]) - float(ta["d"][-1]))
+                if ds_err > max(8.5, 5.0 + 4.0 * dt_gap) or dd_gap > 6.5:
+                    continue
+                app_d = _cosine_dist(ta.get("_feat"), tb.get("_feat"))
+                ca, cb = ta.get("color"), tb.get("color")
+                if app_d is not None:
+                    if app_d > 0.38:
+                        continue
+                else:
+                    # Without appearance embedding, require non-contradictory colors and at least one color match
+                    if not (ca and cb and ca == cb):
+                        continue
+                if ca and cb and ca != cb and (app_d is None or app_d > 0.28):
+                    continue
+                score = ds_err / 10.0 + dd_gap / 7.0 + (app_d if app_d is not None else 0.15)
+                if best_pair is None or score < best_pair[0]:
+                    best_pair = (score, i, j)
+        if best_pair is not None:
+            _, bi, bj = best_pair
+            items[bi] = _merge_two_tracks(items[bi], items[bj])
+            items.pop(bj)
+            changed = True
+
+    items.sort(key=lambda x: int(x["id"]))
+    return items
 
 
 def position_at(track, t):

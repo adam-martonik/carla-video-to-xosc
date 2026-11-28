@@ -118,11 +118,12 @@ def _offset_poly(piece, w=LANE_W):
     return a, b, c, d
 
 
-def apply_lane_sections(xodr_path, sections, frame_len, road_user_id="eastbound", taper_m=TAPER_M, s0=0.0):
+def apply_lane_sections(xodr_path, sections, frame_len, road_user_id="eastbound", taper_m=TAPER_M, s0=0.0, lane_w=LANE_W):
     """Rewrite the lanes of the ego-direction road (netconvert exports it with the widest number of lanes) into lane sections
     that follow the scene builder's sections, with laneOffset keeping every lane that goes on at its lateral position and lane
     links that merge an ending lane into its neighbour (so a waypoint route follows the merge instead of stopping).
     Returns the number of lane sections written, 0 when the road is not found."""
+    lw = max(2.8, min(4.2, float(lane_w or LANE_W)))
     tree = ET.parse(xodr_path)
     road = None
     for r in tree.getroot().iter("road"):
@@ -139,7 +140,7 @@ def apply_lane_sections(xodr_path, sections, frame_len, road_user_id="eastbound"
     for el in list(lanes_el):
         lanes_el.remove(el)
     for p in pieces:
-        a, b, c, d = _offset_poly(p)
+        a, b, c, d = _offset_poly(p, w=lw)
         ET.SubElement(lanes_el, "laneOffset", {"s": "%.4f" % p["s"], "a": "%.4f" % a, "b": "%.6f" % b, "c": "%.8f" % c, "d": "%.10f" % d})
 
     def ids(p):
@@ -163,7 +164,7 @@ def apply_lane_sections(xodr_path, sections, frame_len, road_user_id="eastbound"
                 ET.SubElement(link, "predecessor", {"id": str(prev[j] if j in prev else prev[nearest(j, list(prev))])})
             if nxt is not None:
                 ET.SubElement(link, "successor", {"id": str(nxt[j] if j in nxt else nxt[nearest(j, list(nxt))])})
-            wa, wb, wc, wd = _poly(p["lanes"][j], LANE_W, p["len"])
+            wa, wb, wc, wd = _poly(p["lanes"][j], lw, p["len"])
             ET.SubElement(lane, "width", {"sOffset": "0", "a": "%.4f" % wa, "b": "%.6f" % wb, "c": "%.8f" % wc, "d": "%.10f" % wd})
             mark = template.find("roadMark")
             rm = copy.deepcopy(mark) if mark is not None else ET.Element("roadMark", {"sOffset": "0", "weight": "standard",
@@ -264,18 +265,206 @@ def load_xodr(client, xodr_path):
     return client.get_world()
 
 
+def _eval_existing_elevation(road_el, s_local):
+    """Evaluate a road's existing OpenDRIVE `<elevationProfile>` at `s_local` (0.0 if absent)."""
+    ep = road_el.find("elevationProfile")
+    if ep is None:
+        return 0.0
+    elems = []
+    for el in ep.findall("elevation"):
+        try:
+            elems.append((float(el.get("s", 0.0)), float(el.get("a", 0.0)), float(el.get("b", 0.0)),
+                          float(el.get("c", 0.0)), float(el.get("d", 0.0))))
+        except (TypeError, ValueError):
+            continue
+    if not elems:
+        return 0.0
+    elems.sort(key=lambda row: row[0])
+    chosen = elems[0]
+    for row in elems:
+        if row[0] <= s_local + 1e-6:
+            chosen = row
+        else:
+            break
+    ds = max(0.0, float(s_local) - chosen[0])
+    return chosen[1] + chosen[2] * ds + chosen[3] * ds * ds + chosen[4] * ds * ds * ds
+
+
+def _write_hermite_elevation(road_el, local_pts):
+    """Replace `road_el`'s `<elevationProfile>` with smooth cubic Hermite splines over `local_pts = [(s, z), ...]`."""
+    if len(local_pts) < 2:
+        return False
+    ep = road_el.find("elevationProfile")
+    if ep is None:
+        pv = road_el.find("planView")
+        idx_ins = (list(road_el).index(pv) + 1) if pv is not None else 0
+        ep = ET.Element("elevationProfile")
+        road_el.insert(idx_ins, ep)
+    else:
+        for ch in list(ep):
+            ep.remove(ch)
+    slopes = []
+    for k in range(len(local_pts)):
+        if k == 0:
+            slopes.append((local_pts[1][1] - local_pts[0][1]) / max(local_pts[1][0] - local_pts[0][0], 1e-3))
+        elif k == len(local_pts) - 1:
+            slopes.append((local_pts[-1][1] - local_pts[-2][1]) / max(local_pts[-1][0] - local_pts[-2][0], 1e-3))
+        else:
+            slopes.append((local_pts[k + 1][1] - local_pts[k - 1][1]) / max(local_pts[k + 1][0] - local_pts[k - 1][0], 1e-3))
+    wrote = False
+    for k in range(len(local_pts) - 1):
+        s0, z0 = local_pts[k]
+        s1, z1 = local_pts[k + 1]
+        L = max(s1 - s0, 1e-3)
+        m0, m1 = slopes[k], slopes[k + 1]
+        a = z0
+        b = m0
+        c = (3.0 * (z1 - z0) / (L * L)) - (2.0 * m0 + m1) / L
+        d = (2.0 * (z0 - z1) / (L * L * L)) + (m0 + m1) / (L * L)
+        ET.SubElement(ep, "elevation", {
+            "s": "%.4f" % max(0.0, s0),
+            "a": "%.4f" % a,
+            "b": "%.6f" % b,
+            "c": "%.8f" % c,
+            "d": "%.10f" % d,
+        })
+        wrote = True
+    return wrote
+
+
+def apply_elevation_profile(xodr_path, elev_samples, plan_road=None):
+    """Write smooth cubic `<elevationProfile>` elements into OpenDRIVE roads from `[[s_m, z_m], ...]`.
+    Properly handles two-way opposing carriageways (`westbound` reversed so median elevations match),
+    split pieces (`eastbound_after` shifted by its global `s0`), diverging climbing ramps (`branch`
+    composes its existing ramp rise on top of the main elevation), and junction connectors.
+    Returns the number of roads updated."""
+    if not elev_samples or len(elev_samples) < 2:
+        return 0
+    pts = sorted([(float(p[0]), float(p[1])) for p in elev_samples], key=lambda x: x[0])
+    # Deduplicate monotonic s and enforce safe drivable grade <= 8%
+    clean = [pts[0]]
+    for s_i, z_i in pts[1:]:
+        ds = s_i - clean[-1][0]
+        if ds < 1.0:
+            continue
+        dz = max(-0.08 * ds, min(0.08 * ds, z_i - clean[-1][1]))
+        clean.append((s_i, clean[-1][1] + dz))
+    if len(clean) < 2:
+        return 0
+    z_vals = [p[1] for p in clean]
+    if max(z_vals) - min(z_vals) < 0.35:
+        return 0
+
+    def _interp_main(s_g):
+        if s_g <= clean[0][0]:
+            return clean[0][1]
+        if s_g >= clean[-1][0]:
+            return clean[-1][1]
+        for (sa, za), (sb, zb) in zip(clean, clean[1:]):
+            if s_g <= sb:
+                f = (s_g - sa) / max(sb - sa, 1e-6)
+                return za + f * (zb - za)
+        return clean[-1][1]
+
+    tree = ET.parse(xodr_path)
+    root = tree.getroot()
+    roads_all = list(root.iter("road"))
+    non_junc = [r for r in roads_all if r.get("junction") == "-1"]
+    fork = (plan_road or {}).get("fork")
+    s_split = float(fork["s_b"]) if (isinstance(fork, dict) and fork.get("s_b") is not None) else None
+    split_gap = 4.0
+
+    def _sumo_id(r):
+        ud = r.find("userData")
+        return ud.get("value") if ud is not None else r.get("name")
+
+    # Determine full main road length for reversing `westbound`
+    total_len = 0.0
+    if plan_road and plan_road.get("centerline") and len(plan_road["centerline"]) >= 2:
+        from agents.road_frame import RoadFrame
+        total_len = RoadFrame(plan_road["centerline"]).length
+    if total_len < 10.0:
+        for r in non_junc:
+            sid = _sumo_id(r)
+            rl = float(r.get("length", 0.0) or 0.0)
+            if sid == "eastbound_after" and s_split is not None:
+                total_len = max(total_len, s_split + split_gap + rl)
+            else:
+                total_len = max(total_len, rl)
+
+    updated = 0
+    road_end_z = {}  # road_id -> (z_start, z_end)
+    for road in non_junc:
+        rlen = float(road.get("length", 0.0) or 0.0)
+        if rlen < 10.0:
+            continue
+        sid = _sumo_id(road)
+        if sid == "westbound":
+            # Westbound runs from global s = total_len down to 0: reverse elevation so median heights match!
+            grid_s = sorted({0.0, rlen} | {
+                round(total_len - sg, 3) for sg, _ in clean if 0.5 < (total_len - sg) < rlen - 0.5
+            })
+            if len(grid_s) < 2:
+                grid_s = [0.0, rlen]
+            # Preserve any existing elevation on westbound (e.g. when westbound follows an elevated left branch)
+            local_pts = [(sl, _interp_main(total_len - sl) + _eval_existing_elevation(road, sl)) for sl in grid_s]
+        elif sid in ("eastbound_after", "branch") and s_split is not None:
+            s_off = s_split + split_gap
+            grid_s = sorted({0.0, rlen} | {
+                round(sg - s_off, 3) for sg, _ in clean if 0.5 < (sg - s_off) < rlen - 0.5
+            })
+            if sid == "branch":
+                # Keep dense sampling over the branch rise so existing ramp height is preserved smoothly
+                grid_s = sorted(set(grid_s) | {round(20.0 * k, 3) for k in range(1, int(rlen / 20.0))})
+                local_pts = [(sl, _interp_main(s_off + sl) + _eval_existing_elevation(road, sl)) for sl in grid_s]
+            else:
+                local_pts = [(sl, _interp_main(s_off + sl)) for sl in grid_s]
+        else:
+            # Standard eastbound / single road
+            grid_s = sorted({0.0, rlen} | {round(sg, 3) for sg, _ in clean if 0.5 < sg < rlen - 0.5})
+            local_pts = [(sl, _interp_main(sl)) for sl in grid_s]
+        if _write_hermite_elevation(road, local_pts):
+            updated += 1
+            road_end_z[road.get("id")] = (local_pts[0][1], local_pts[-1][1])
+
+    # Smoothly bridge junction connecting roads between their predecessor and successor endpoint elevations
+    for road in roads_all:
+        if road.get("junction") == "-1":
+            continue
+        rlen = float(road.get("length", 0.0) or 0.0)
+        if rlen < 0.5:
+            continue
+        pred = road.find("link/predecessor")
+        succ = road.find("link/successor")
+        if pred is None or succ is None:
+            continue
+        p_id = pred.get("elementId") if pred.get("elementType") == "road" else None
+        s_id = succ.get("elementId") if succ.get("elementType") == "road" else None
+        if p_id in road_end_z and s_id in road_end_z:
+            z0 = road_end_z[p_id][1] if pred.get("contactPoint") == "end" else road_end_z[p_id][0]
+            z1 = road_end_z[s_id][0] if succ.get("contactPoint") == "start" else road_end_z[s_id][1]
+            if abs(z0) > 1e-3 or abs(z1) > 1e-3:
+                _write_hermite_elevation(road, [(0.0, z0), (rlen, z1)])
+
+    if updated:
+        tree.write(xodr_path, encoding="utf-8", xml_declaration=True)
+    return updated
+
+
 def build_and_load_map(client, net_xml, out_dir=None, plan_road=None):
     out_dir = out_dir or os.path.dirname(net_xml)
     xodr_path = os.path.join(out_dir, os.path.basename(net_xml).replace(".net.xml", ".xodr"))
     net_to_xodr(net_xml, xodr_path)
+    lane_w = float((plan_road or {}).get("lane_width_m") or LANE_W)
     for pc in (plan_road or {}).get("xodr_pieces") or []:          # road pieces whose lane count changes inside them
-        apply_lane_sections(xodr_path, pc["sections"], pc["s1"] - pc["s0"], road_user_id=pc["road"], s0=pc["s0"])
+        apply_lane_sections(xodr_path, pc["sections"], pc["s1"] - pc["s0"], road_user_id=pc["road"], s0=pc["s0"], lane_w=lane_w)
     n = move_signals_off_lanes(xodr_path)
     sides = shoulder_sides(plan_road)
     one_way = bool(plan_road.get("one_way")) if (plan_road or {}).get("sections") else None
     w = add_shoulders(xodr_path, float((plan_road or {}).get("shoulder_m", 3.0)), sides, one_way=one_way,
                       skip_roads=tuple((plan_road or {}).get("no_shoulder") or ()),
                       skip_road_sides=(plan_road or {}).get("no_shoulder_sides")) if sides else 0
+    elev_n = apply_elevation_profile(xodr_path, (plan_road or {}).get("elevation_profile"), plan_road=plan_road)
     world = load_xodr(client, xodr_path)
-    print(f"[map] loaded {world.get_map().name} from {os.path.basename(xodr_path)} ({n} signals moved off the lanes, {w} shoulder(s) added)")
+    print(f"[map] loaded {world.get_map().name} from {os.path.basename(xodr_path)} ({n} signals moved off the lanes, {w} shoulder(s) added, {elev_n} elevation road(s))")
     return world

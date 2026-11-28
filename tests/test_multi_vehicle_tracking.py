@@ -148,14 +148,13 @@ class TestMultiVehicleTracking(unittest.TestCase):
             "ego": {"lane": "right", "speed_kmh": 50.0, "behavior": "cruise"},
             "actors": [],
             "replay": [
-                # Turning vehicle entering at t=2.0 s well ahead of ego (s=95..98 m): must keep true turning heading & spawn_at_s
+                # Turning vehicle ahead of ego and r_mid (s=155..158 m): keeps true turning heading and spawns at t=0.0
                 {
                     "id": "r_turn", "type": "van", "color": "white", "kind": "turning",
-                    "path": [[2.0, 95.0, 7.0], [3.0, 96.0, 4.0], [4.0, 97.0, 0.5], [5.0, 98.0, -3.0]],
+                    "path": [[2.0, 155.0, 7.0], [3.0, 156.0, 4.0], [4.0, 157.0, 0.5], [5.0, 158.0, -3.0]],
                     "speed": [[2.0, 12.0], [5.0, 12.0]],
                 },
-                # Mid-clip same-direction entrant whose t=0 linear back-extrapolation lands on ego (s0=0, d=0 -> blocked at t=0),
-                # but at t=3.0 s is clearly ahead at s=65 m in left lane -> rescued via spawn_at_s=3.0!
+                # Mid-clip same-direction entrant: must back-extrapolate to a valid on-road t=0.0 start (no spawn_at_s)
                 {
                     "id": "r_mid", "type": "pickup", "color": "blue", "kind": "same",
                     "path": [[3.0, 65.0, 3.5], [4.0, 88.0, 3.5], [5.0, 111.0, 3.5]],
@@ -172,11 +171,17 @@ class TestMultiVehicleTracking(unittest.TestCase):
         vid_t = plan["idmap"]["r_turn"]
         self.assertEqual(objs[vid_t]["type"], "van")
         kt_t = plan["agents"][vid_t]["kinematic_track"]
-        # Crossing heading must point across the road (around -70..-90 deg), NOT clamped to ±18 deg of eastbound (0 deg)!
-        self.assertGreater(abs(kt_t[2][3]), 40.0)
-        self.assertAlmostEqual(plan["agents"][vid_t].get("spawn_at_s", 0.0), 2.0, places=1)
+        # Rule 1: Every vehicle spawns at t = 0.0 (no mid-sim spawn_at_s pop-in) with continuous full-scenario track
+        self.assertEqual(plan["agents"][vid_t].get("spawn_at_s", 0.0), 0.0)
+        self.assertAlmostEqual(kt_t[0][0], 0.0, places=2)
+        # Crossing heading during the turn window (t ~ 3.0 s) must point across the road (> 40 deg), NOT clamped to ±18 deg!
+        mid_rows = [row for row in kt_t if 2.4 <= row[0] <= 4.4]
+        self.assertTrue(any(abs(row[3]) > 40.0 for row in mid_rows))
         self.assertIn("r_mid", plan["idmap"])
-        self.assertEqual(objs[plan["idmap"]["r_mid"]]["type"], "pickup")
+        vid_m = plan["idmap"]["r_mid"]
+        self.assertEqual(objs[vid_m]["type"], "pickup")
+        self.assertEqual(plan["agents"][vid_m].get("spawn_at_s", 0.0), 0.0)
+        self.assertAlmostEqual(plan["agents"][vid_m]["kinematic_track"][0][0], 0.0, places=2)
 
     def test_crossroad_replay_places_tracked_vehicles_with_fine_types_and_respects_crash_corridor(self):
         spec, _ = scene_spec.normalize({

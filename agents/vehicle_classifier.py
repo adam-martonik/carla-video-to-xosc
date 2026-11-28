@@ -75,7 +75,10 @@ VIEW_CHOICE_KEYS = {
     "B": "front",
     "C": "side_left",
     "D": "side_right",
-    "E": "oblique",
+    "E": "rear_left",
+    "F": "rear_right",
+    "G": "front_left",
+    "H": "front_right",
 }
 
 CROP_DECISION_QS = {
@@ -122,13 +125,16 @@ CROP_DECISION_QS = {
     },
     "view": {
         "type": "choice",
-        "instructions": "Which side/angle of the vehicle faces the camera?",
+        "instructions": "Which side/3D orientation of the vehicle faces the camera?",
         "criteria": {
-            "A": "rear end (taillights and rear bumper visible)",
-            "B": "front end (headlights and grille visible)",
-            "C": "left side profile (facing left)",
-            "D": "right side profile (facing right)",
-            "E": "oblique three-quarter view",
+            "A": "directly rear (taillights and rear bumper facing camera, driving away)",
+            "B": "directly front (headlights and grille facing camera, oncoming)",
+            "C": "left side profile (moving right-to-left across camera)",
+            "D": "right side profile (moving left-to-right across camera)",
+            "E": "rear-left three-quarter view (angled left, driving away)",
+            "F": "rear-right three-quarter view (angled right, driving away)",
+            "G": "front-left three-quarter view (angled left, approaching)",
+            "H": "front-right three-quarter view (angled right, approaching)",
         },
     },
 }
@@ -533,7 +539,11 @@ def classify_all_tracks(tracks, video=None, crops_map=None, frame_hw=None, use_v
             if h_ref > 0.5:
                 tr["elev_ratio"] = round(float(tr["phys_height_m"]) / h_ref, 3)
         if orient:
+            from agents import vehicle_signals
             tr["orientation"] = orient
+            oy = vehicle_signals.orientation_rel_yaw_deg(orient)
+            if oy is not None:
+                tr["orientation_yaw_deg"] = oy
         if vlm_col:
             top_c = max(vlm_col, key=vlm_col.get)
             if vlm_col[top_c] >= 0.35:

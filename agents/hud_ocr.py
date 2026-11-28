@@ -17,6 +17,22 @@ _SPEED_GLUED_GPS_RE = re.compile(r"\.\d{4,}([0-9OoIl|SsTtBbZz]{2})\s*(MPH|KMH|KM
 _DIGIT_FIX = str.maketrans("OoIl|SsTtBbZz", "0011155778822")
 
 
+def despike_speeds(rows, max_jump_kmh=14.0):
+    """Hampel / 5-sample median despiker on HUD speed rows `[{'t', 'speed_kmh', ...}]` so single-frame
+    OCR digit misreads (e.g. '41 MPH' amidst '33 MPH') never corrupt ego speed profiles."""
+    if not rows or len(rows) < 3:
+        return list(rows or [])
+    out = [dict(r) for r in rows]
+    vals = [float(r["speed_kmh"]) for r in out]
+    for i in range(len(vals)):
+        lo, hi = max(0, i - 2), min(len(vals), i + 3)
+        win = sorted(vals[lo:hi])
+        med = win[len(win) // 2]
+        if abs(vals[i] - med) > float(max_jump_kmh):
+            out[i]["speed_kmh"] = round(med, 3)
+    return out
+
+
 def _get_ocr():
     """Lazy singleton for RapidOCR (CPU ONNX). Returns None if rapidocr-onnxruntime is unavailable."""
     global _OCR, _OCR_FAILED
@@ -86,9 +102,9 @@ def _hud_strips(frame):
     )
 
 
-def _ocr_strip(ocr, strip):
+def _ocr_strip_text(ocr, strip):
     if strip is None or strip.size == 0:
-        return None, None
+        return ""
     h, w = strip.shape[:2]
     if h < 70:
         scale = 2.4 if h < 45 else 2.0
@@ -98,8 +114,14 @@ def _ocr_strip(ocr, strip):
         strip = cv2.resize(strip, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     res, _ = ocr(strip)
     if not res:
+        return ""
+    return " ".join(str(r[1]) for r in res if len(r) >= 2)
+
+
+def _ocr_strip(ocr, strip):
+    txt = _ocr_strip_text(ocr, strip)
+    if not txt:
         return None, None
-    txt = " ".join(str(r[1]) for r in res if len(r) >= 2)
     return parse_hud_speed(txt)
 
 
@@ -131,7 +153,7 @@ def read_overlay_speeds(video, times):
             if fr is None:
                 continue
             for si, st in enumerate(_hud_strips(fr)):
-                kmh, unit = _ocr_strip(ocr, st)
+                kmh, _ = _ocr_strip(ocr, st)
                 if kmh is not None:
                     strip_idx = si
                     break
@@ -145,10 +167,9 @@ def read_overlay_speeds(video, times):
             fr = _grab(t)
             if fr is None:
                 continue
-            strips = _hud_strips(fr)
-            kmh, unit = _ocr_strip(ocr, strips[strip_idx])
+            kmh, unit = _ocr_strip(ocr, _hud_strips(fr)[strip_idx])
             if kmh is not None:
                 out.append({"t": t, "speed_kmh": kmh, "speed_unit": unit})
-        return out
+        return despike_speeds(out)
     finally:
         cap.release()

@@ -469,7 +469,8 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
                 for a in self._world.get_actors():
                     tid = getattr(a, "type_id", "")
                     role = (getattr(a, "attributes", None) or {}).get("role_name", "")
-                    if (tid.startswith(("vehicle.", "walker.", "sensor.", "static.prop.streetbarrier")) or role == "road_barrier") and a.id not in seen:
+                    if (tid.startswith(("vehicle.", "walker.", "sensor.", "static.prop.streetbarrier"))
+                            or role in ("road_barrier", "road_scenery")) and a.id not in seen:
                         ids.append(a.id)
                         seen.add(a.id)
             except Exception:
@@ -681,10 +682,6 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
             pspec = pa.get(aid, {})
             if pspec.get("mode") == "skip":
                 continue
-            spawn_at_s = float(pspec.get("spawn_at_s") or 0.0)
-            if spawn_at_s > 0.0 and aid != self._control_id:
-                self._pending_spawns[aid] = spawn_at_s
-                continue
             actor = _spawn_one(aid, a)
             if actor is None:
                 continue
@@ -706,6 +703,11 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
                 if p is not None:
                     self._spawned_ids.append(p.id)
         motion_runner.spawn_barriers(world, bp_lib, road_pl, self._spawned_ids)
+        try:
+            from agents import scenery_builder
+            scenery_builder.spawn_scenery(world, bp_lib, road_pl, self._spawned_ids)
+        except Exception:
+            pass
 
         def _record_contact(ev, aid):
             t = world.get_snapshot().timestamp.elapsed_seconds
@@ -1012,10 +1014,17 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
             if not actor.is_alive:
                 continue
             kt = pa[aid]["kinematic_track"]
-            pose = motion_runner.sample_kinematic_track(kt, now)
-            if pose is None:
-                continue
-            kx, ky, kh_deg, kspd = pose
+            if now < kt[0][0] - 1e-6:
+                _, kx, ky, kh_deg, _ = kt[0]
+                kspd = 0.0
+            elif now > kt[-1][0] + 1e-6:
+                _, kx, ky, kh_deg, _ = kt[-1]
+                kspd = 0.0
+            else:
+                pose = motion_runner.sample_kinematic_track(kt, now)
+                if pose is None:
+                    continue
+                kx, ky, kh_deg, kspd = pose
             wp = world.get_map().get_waypoint(carla.Location(kx, -ky, self._kin_z.get(aid, 0.0)), project_to_road=True)
             z_road = (wp.transform.location.z + 0.05) if wp is not None else self._kin_z.get(aid, 0.2)
             self._kin_z[aid], self._kin_spd[aid] = z_road, kspd

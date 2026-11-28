@@ -1,0 +1,20 @@
+# Fast dashcam-tuned BoT-SORT for ONNX/DirectML YOLO26s-seg (15 fps moving camera).
+# Uses sparse optical flow Global Motion Compensation (GMC) + generous track_buffer=45;
+# post-tracking HSV appearance & 3D kinematic stitching is handled by vehicle_tracks.stitch_tracklets.
+
+tracker_type: botsort
+track_high_thresh: 0.25
+track_low_thresh: 0.08
+new_track_thresh: 0.25
+track_buffer: 45
+match_thresh: 0.80
+fuse_score: True
+
+# Global Motion Compensation for moving dashcam
+gmc_method: sparseOptFlow
+
+# Skip separate external cls.pt ReID download when running ONNX backend
+proximity_thresh: 0.45
+appearance_thresh: 0.75
+with_reid: False
+model: auto

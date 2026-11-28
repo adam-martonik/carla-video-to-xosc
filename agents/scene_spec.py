@@ -210,6 +210,13 @@ def _replay(v):
             item["type_confidence"] = round(_num(r.get("type_confidence"), 0.0, 1.0, 0.5), 3)
         if r.get("orientation"):
             item["orientation"] = str(r.get("orientation"))[:24]
+        if r.get("orientation_yaw_deg") is not None:
+            item["orientation_yaw_deg"] = round(_num(r.get("orientation_yaw_deg"), -180.0, 180.0, 0.0), 1)
+        if isinstance(r.get("signals"), dict):
+            item["signals"] = {
+                "brake_at_s": round(float(r["signals"]["brake_at_s"]), 2) if r["signals"].get("brake_at_s") is not None else None,
+                "turn_signal": r["signals"].get("turn_signal") if r["signals"].get("turn_signal") in ("left", "right") else None,
+            }
         out.append(item)
     return out
 
@@ -248,6 +255,25 @@ def normalize(obj):
     note = road.get("curve_note")
     spec["road"]["curve_note"] = str(note)[:200] if note else None
     spec["road"]["lane_profile"] = _lane_profile(road.get("lane_profile"))
+    for rk in ("road_grade", "traffic_light_ego"):
+        if road.get(rk):
+            spec["road"][rk] = str(road[rk])[:64]
+    if road.get("lane_width_m") is not None:
+        spec["road"]["lane_width_m"] = round(_num(road.get("lane_width_m"), 2.8, 4.2, 3.5), 2)
+    if isinstance(road.get("occlusion_structures"), list) and road["occlusion_structures"]:
+        occ_clean = []
+        for rec in road["occlusion_structures"][:24]:
+            if isinstance(rec, dict) and rec.get("x") is not None and rec.get("y") is not None:
+                occ_clean.append(dict(rec))
+        if occ_clean:
+            spec["road"]["occlusion_structures"] = occ_clean
+    if isinstance(road.get("elevation_profile"), list) and len(road["elevation_profile"]) >= 2:
+        ep_clean = []
+        for p in road["elevation_profile"][:100]:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                ep_clean.append([round(_num(p[0], 0.0, 2000.0, 0.0), 2), round(_num(p[1], -50.0, 50.0, 0.0), 3)])
+        if len(ep_clean) >= 2:
+            spec["road"]["elevation_profile"] = ep_clean
     spec["traffic"] = _traffic(obj.get("traffic"))
     ego = obj.get("ego") or {}
     spec["ego"]["type"] = _pick(ego.get("type"), EGO_TYPES, "car")
@@ -330,6 +356,8 @@ def normalize(obj):
             "time_of_day": _pick(env.get("time_of_day"), TIME_OF_DAY, "day"),
             "weather": _pick(env.get("weather"), WEATHERS, "clear"),
         }
+        if env.get("sun_direction"):
+            spec["environment"]["sun_direction"] = str(env["sun_direction"])[:24]
     if obj.get("ego_s_start") is not None:
         spec["ego_s_start"] = round(_num(obj.get("ego_s_start"), 5.0, 200.0, 15.0), 2)
     da = obj.get("dashcam_actors")
