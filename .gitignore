@@ -202,3 +202,8 @@ models/depth/
 
 # Ground-truth commentary text files
 data/*.txt
+
+# Presentation decks
+*.pptx
+vysvetlenie_pipeline.txt
+config.example
