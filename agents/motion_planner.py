@@ -2,7 +2,7 @@
 Motion planning stage: asks the LLM how every generated actor should MOVE and returns a validated JSON plan.
 
 The public AutoScenario pipeline only places actors (spawn + brake). This stage adds the missing behaviour:
-speed, route, start trigger per actor. The plan is executed by agents/motion_runner.py.
+speed, route, start trigger per actor. The plan is executed by agents/motion_runner/.
 
 Plan schema (all coordinates in the SUMO net frame, i.e. the frame of the lane table in the prompt):
 {

@@ -1,6 +1,6 @@
 """
 Scene specification: the small, fixed JSON that a (local, small) vision model fills in from a video.
-Everything after this step is deterministic code (agents/scene_builder.py), so a weak model cannot break the
+Everything after this step is deterministic code (agents/scene_builder/), so a weak model cannot break the
 pipeline: values are validated, clamped and defaulted here.
 
 {

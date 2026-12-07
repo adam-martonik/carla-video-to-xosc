@@ -1,6 +1,6 @@
 # Scenario Generation & Simulation Rules
 
-These rules are mandatory invariants for the `carla-video-to-xosc` pipeline (`agents/vehicle_tracks.py`, `agents/local_pipeline.py`, `agents/scene_builder.py`, `agents/map_builder.py`, `agents/scenery_builder.py`, `agents/motion_runner.py`, `agents/carla_env.py`, and `agents/scenario_check.py`).
+These rules are mandatory invariants for the `carla-video-to-xosc` pipeline (`agents/vehicle_tracks.py`, `agents/local_pipeline/`, `agents/scene_builder/`, `agents/map_builder.py`, `agents/scenery_builder.py`, `agents/motion_runner/`, `agents/carla_env.py`, and `agents/scenario_check.py`).
 
 ## 1. Spawn at `t = 0` with Full-Scenario Decided Paths
 - **Begin-of-simulation spawning only**: Every vehicle in a scenario MUST be spawned at `t = 0.0`. Mid-simulation spawning (`spawn_at_s > 0` / `pending_spawns`) is forbidden.

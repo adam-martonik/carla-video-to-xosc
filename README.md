@@ -156,12 +156,36 @@ This project is **open-source** and licensed under the **MIT License**. See the 
 
 🚀 **Let’s build safer AV systems together!** 🚗💨  
 
+## Pipeline stages
+The video -> scenario pipeline runs in 11 stages, each in its own module:
+
+| # | Stage | Module |
+|---|---|---|
+| 1 | Video analysis (ego motion, tracking, crash moment, HUD speed, road probes) | `agents/local_pipeline/video_analysis.py` |
+| 2 | Crash analysis (3D tracker, crash window, contact parts, vehicle types) | `agents/local_pipeline/crash_analysis.py` |
+| 3 | Road interpretation (curve, lane profile, forks) | `agents/local_pipeline/road_interpretation.py` |
+| 4 | Actor interpretation -> scene spec | `agents/local_pipeline/actor_interpretation.py` |
+| 5 | Corner case (what happens, independent of any map) -> `CornerCase` | `agents/scene_builder/corner_case.py` |
+| 6 | Map (road geometry + .net.xml); `GeneratedMap` today, any object with `build(ctx)` via `scene_builder.build(..., map_source=...)` | `agents/scene_builder/maps/` |
+| 7 | Implant the corner case onto the map (ego, actors, expectations); uses only `maps/road_model.py` | `agents/scene_builder/implant.py`, `implant_actors.py`, `expectations.py` |
+| 8 | Background traffic (measured replay + 2D deconfliction) | `agents/scene_builder/background.py` |
+| 9 | Output (`_scene_obj.txt`, `_motion.json`, `_spec.json`) | `agents/scene_builder/output.py` |
+| 10 | Simulation in CARLA (`SimSession`: setup / simulate / finish) | `agents/motion_runner/session.py` |
+| 11 | Check & export | `agents/local_pipeline/phase2.py` |
+
+`phase1()` runs 1-4 and then `scene_builder.build()` (5-9); `phase2()` runs 10-11.
+
 ## Movement stage (added)
 After the object layout and scene generation, `agents/motion_stage.py` adds what the public repo lacks: movement.
 1. `agents/motion_planner.py` asks the LLM for a JSON motion plan (mode, speed, path, start trigger per actor) -> `<scene>_motion.json`.
 2. `agents/map_builder.py` exports the SUMO net to OpenDRIVE (signals moved off the lanes) and loads it in CARLA.
-3. `agents/motion_runner.py` spawns the actors from `<scene>_scene_obj.txt`, drives them along waypoint routes with a pure-pursuit
-   controller, walks pedestrians, records collisions -> `<scene>_motion_result.json`.
+3. `agents/motion_runner/` (stage 10, simulation) spawns the actors from `<scene>_scene_obj.txt`, drives them along waypoint routes with a pure-pursuit
+   controller, walks pedestrians, records collisions -> `<scene>_motion_result.json`. The package is split by concern: `session.py`
+   (`SimSession` with the phases `setup()` (connect, map, spawn at t = 0, followers, cameras), `simulate()` (the fixed-step loop) and
+   `finish()` (results, final view); teardown always runs), `run.py` (`run_motion()`, same signature as before), `followers.py`
+   (route / IDM / cut-in controllers), `routes.py`, `contacts.py` (contact detection, kinematic -> physics handover), `camera.py`,
+   `environment.py` (weather, lights), `barriers.py`, `kinematics.py`, `constants.py`, `cli.py`. It re-exports every name, so
+   `from agents import motion_runner` works as before.
 Every experiment script calls `run_motion_stage(output_folder, scene_id)` at the end. `AS_MOTION=0` skips it, `AS_MOTION_RUN=0` only
 writes the plan (no CARLA needed), `AS_MOTION_MAP=0` keeps the currently loaded map. Standalone: `python -m agents.motion_runner <scene_id> --no-map`.
 
@@ -171,7 +195,7 @@ at 1.5 m/s^2, vehicles brake hard 0.4 s after a crash. Vehicles flagged `already
 away from rest. `<scene>_motion_result.json` reports the peak acceleration of each vehicle before the first collision.
 
 ## Standard OpenSCENARIO export (added)
-`agents/motion_runner.py` also records the pose of every actor at every tick -> `<scene>_trajectories.json` (raw CARLA frame).
+`agents/motion_runner/session.py` also records the pose of every actor at every tick -> `<scene>_trajectories.json` (raw CARLA frame).
 `python -m agents.xosc_export <folder> <scene_id> [--dt 0.1] [--hold 0.3] [--xsd tests/fixtures/OpenSCENARIO.xsd]` turns it into
 `<scene>.xosc` (OpenSCENARIO 1.0, replayable with CARLA ScenarioRunner, ego named `hero`, road network `<scene>.xodr`):
 - `agents/traj_smoothing.py` (ported from carla-video-to-xosc): Hampel outlier filter, RTS Kalman smoothing of x(t) and y(t), then speed, acceleration, braking, jerk and cornering limits per vehicle class. The path shape is kept, only the timing along it changes.
@@ -181,9 +205,10 @@ away from rest. `<scene>_motion_result.json` reports the peak acceleration of ea
 
 ## Road shape, traffic and contact checking (added)
 `python -m agents.local_pipeline <video> --out <folder>` builds the scene from the video without any hand editing:
+- `agents/local_pipeline/` is split by stage: `video_analysis.py` (1: ego motion, vehicle tracking, crash moment, HUD speed, road probes), `crash_analysis.py` (2: 3D tracker, crash window, contact parts, vehicle classification), `road_interpretation.py` (3: curve, lane profile, forks), `actor_interpretation.py` (4: measured scene, crash, replay -> spec), `phase1.py` (orchestrates 1-4, then `agents/scene_builder/` for 5-9), `phase2.py` (11: CARLA check & export), `captions.py`, `common.py`, `cli.py`. The package re-exports every name, so `from agents import local_pipeline` works as before.
 - `agents/road_curve.py` measures the road bend from the ego yaw rate (optical flow of the far field + the speed overlay); the road is straight when the estimate is weak or the model's left/right answer disagrees. `agents/road_probes.py` reads vehicles per lane, the road edges (barrier / shoulder / open) and one-way vs two-way from the frames, and searches the crash moment coarse-to-fine.
-- `agents/scene_builder.py` places everything in road coordinates (`agents/road_frame.py`), so lanes, traffic, the cutting car and the ego route follow the curve. Measured traffic is queued ahead (never in the crash corridor, at most 12 vehicles).
-- The cutting car is steered from live positions (`agents/intercept.py`) instead of a pre-computed path; after contact it stops steering and both cars brake. `agents/map_builder.py` adds a paved shoulder, `agents/motion_runner.py` puts barrier props on the edges.
+- `agents/scene_builder/` places everything in road coordinates (`agents/road_frame.py`), so lanes, traffic, the cutting car and the ego route follow the curve. Measured traffic is queued ahead (never in the crash corridor, at most 12 vehicles).
+- The cutting car is steered from live positions (`agents/intercept.py`) instead of a pre-computed path; after contact it stops steering and both cars brake. `agents/map_builder.py` adds a paved shoulder, `agents/motion_runner/barriers.py` puts barrier props on the edges.
 - `agents/scenario_check.py` accepts a run only when the expected pair touched inside the time window, the contact direction fits (a cut-in must be a side contact) and nothing else was hit. A failed run is repeated with changed controller parameters (4 runs at most) and the report says which rule failed.
 - If CARLA rejects a curved map the road is rebuilt straight and the report says so. `python -m tools.smoke_curved_map` tests curved maps against a running CARLA.
 - Tests: `python -m unittest discover -s tests -v` (no CARLA needed).

@@ -1,0 +1,39 @@
+"""
+The road interface the implant / background / output stages use. The generated Road (maps/generated.py)
+implements it; a custom map has to provide the same members to receive an implanted corner case.
+
+Frames: SUMO net frame (x east, y north). Headings: east 0, north 90, west 180, south -90.
+"""
+from typing import Optional, Protocol, Sequence, Tuple
+
+
+class RoadModel(Protocol):
+    kind: str                       # "straight" or "crossroad"
+    L: int                          # lanes in the ego direction
+    Lw: int                         # lanes in the opposite direction
+    W: float                        # lane width, m
+    one_way: bool
+    frame: object                   # RoadFrame (s, d) <-> (x, y) along the centreline; None on a crossroad
+    end_s: Optional[float]          # last usable s on a straight road
+    sections: Optional[list]        # lane sections along s (lane profile / fork)
+    C: Optional[Tuple[float, float]]    # crossroad centre
+    half_j: float                   # crossroad: half size of the junction box
+
+    @property
+    def varying(self) -> bool: ...                                   # lane count changes along the road
+
+    # straight road (road coordinates s along, k lane index from the right)
+    def has_lane(self, s: float, k: int) -> bool: ...
+    def clamp_lane(self, s: float, k: int) -> int: ...
+    def right_edge_d(self, s: float) -> float: ...
+    def lane_point(self, s: float, k: int) -> Sequence[float]: ...
+    def lane_heading(self, s: float) -> float: ...
+    def opposite_lane_point(self, s: float, k: int) -> Sequence[float]: ...
+    def end_point(self, k: int) -> list: ...
+
+    # crossroad arms
+    def off(self, k: int) -> float: ...
+    def northbound_x(self, k: int) -> float: ...
+    def southbound_x(self, k: int) -> float: ...
+    def eastbound_y(self, k: int) -> float: ...
+    def westbound_y(self, k: int) -> float: ...
