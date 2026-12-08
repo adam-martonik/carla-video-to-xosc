@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents.intercept import CutInConfig, CutInController
+from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
 
 DT = 0.05
 EGO_D = -5.25

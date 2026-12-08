@@ -82,7 +82,9 @@ def analyse_video(st):
 
 def phase1(video, out, spec_path=None, fps=None, assume_crash=True, reuse=False,
            yolo_model=None, track_fps=10.0, classify_all=True, save_track_video=False):
-    from agents import llm_backend, scene_builder, scene_spec
+    from agents import scene_builder
+    from agents.stages.stage01_video_analysis import stage01_llm_backend as llm_backend
+    from agents.stages.stage01_video_analysis import stage01_scene_spec as scene_spec
     os.makedirs(out, exist_ok=True)
     t0 = time.time()
     st = Phase1State(video, out, spec_path, fps, assume_crash, reuse,

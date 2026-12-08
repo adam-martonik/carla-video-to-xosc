@@ -8,7 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import map_builder, scene_builder
+from agents import scene_builder
+from agents.stages.stage10_simulation import stage10_map_builder as map_builder
 
 
 def make_xodr(tmp, one_way=False):

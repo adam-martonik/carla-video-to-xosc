@@ -78,7 +78,7 @@ def main():
             classify_all=not a.no_classify_all, save_track_video=a.save_track_video,
         )
         if want_variants:
-            from agents import scenario_variants
+            from agents.stages.stage11_check_export import scenario_variants
             manifest = scenario_variants.build_variants(
                 spec, a.out, road_presets=a.road_variants, timing_presets=a.timing_variants,
                 combine=a.variant_combine, crashing_only=a.crashing_only,
@@ -90,7 +90,7 @@ def main():
         if os.path.exists(spec_fn):
             spec = _load(spec_fn)
         if want_variants and spec is not None:
-            from agents import scenario_variants
+            from agents.stages.stage11_check_export import scenario_variants
             manifest = scenario_variants.build_variants(
                 spec, a.out, road_presets=a.road_variants, timing_presets=a.timing_variants,
                 combine=a.variant_combine, crashing_only=a.crashing_only,
@@ -100,7 +100,7 @@ def main():
         elif os.path.exists(man_fn):
             manifest = _load(man_fn)
     if manifest is not None:
-        from agents import scenario_variants
+        from agents.stages.stage11_check_export import scenario_variants
         if not a.no_sim:
             manifest = phase2_variants(
                 a.out, manifest=manifest, max_iter=a.max_iter,

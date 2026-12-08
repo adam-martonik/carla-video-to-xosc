@@ -12,20 +12,17 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import (
-    camera_geom,
-    depth_geom,
-    local_pipeline,
-    map_builder,
-    road_curve,
-    scenario_check,
-    scene_builder,
-    scene_spec,
-    scenery_builder,
-    vehicle_tracks,
-    visual_odometry,
-)
-from agents.road_frame import RoadFrame, lane_offset
+from agents import local_pipeline, scene_builder
+from agents.stages.stage04_actor_interpretation import stage04_camera_geom as camera_geom
+from agents.stages.stage04_actor_interpretation import stage04_depth_geom as depth_geom
+from agents.stages.stage10_simulation import stage10_map_builder as map_builder
+from agents.stages.stage03_road_interpretation import road_curve
+from agents.stages.stage11_check_export import scenario_check
+from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
+from agents.stages.stage10_simulation import stage10_scenery_builder as scenery_builder
+from agents.stages.stage04_actor_interpretation import stage04_vehicle_tracks as vehicle_tracks
+from agents.stages.stage04_actor_interpretation import visual_odometry
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
 
 def _base_spec(lanes=3, one_way=False, ego_lane="right", ego_speed=60.0, actors=(), event=None):
@@ -414,7 +411,7 @@ class TestScenarioRulesRegressions(unittest.TestCase):
     def test_pick_crash_candidates_valley_never_suppresses_global_peak(self):
         # Video 1 regression: valley at t=9.0 (score 0.130) between peaks at t=8.0 (0.286) and t=10.0 (0.329)
         # must NEVER outscore and suppress the global maximum peak at t=10.0.
-        from agents import road_probes
+        from agents.stages.stage01_video_analysis import stage01_road_probes as road_probes
         scores = [
             {"t": 6.0, "score": 0.082},
             {"t": 7.0, "score": 0.136},
@@ -460,7 +457,7 @@ class TestScenarioRulesRegressions(unittest.TestCase):
     def test_side_strike_long_offset_and_ready_strike_guard(self):
         # Video 1 regression: side_strike cut-in must target behind ego's center (long_offset_m <= -1.0) and
         # hold outside ego's lane while ahead of ego so c1's front-right hits POV's left side (not POV hitting c1).
-        from agents.intercept import CutInConfig, CutInController
+        from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
         spec = _base_spec(
             lanes=3, one_way=True, ego_lane="right", ego_speed=60.0,
             actors=[{"id": "c1", "type": "car", "relation": "beside", "lane": "left", "behavior": "cutting_in", "color": "white"}],

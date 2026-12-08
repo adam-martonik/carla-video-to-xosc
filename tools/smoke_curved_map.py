@@ -22,7 +22,7 @@ MAX_DEVIATION_M = 1.5
 
 
 def build_net(tmp):
-    from agents.map_builder import find_netconvert
+    from agents.stages.stage10_simulation.stage10_map_builder import find_netconvert
     pts = [(RADIUS * math.sin(a), RADIUS * (1 - math.cos(a))) for a in [i * (math.pi / 2) / 45 for i in range(46)]]
     nod, edg, net = (os.path.join(tmp, n) for n in ("arc.nod.xml", "arc.edg.xml", "arc.net.xml"))
     with open(nod, "w") as f:
@@ -40,7 +40,8 @@ def build_net(tmp):
 
 def main():
     import carla
-    from agents import map_builder, motion_runner
+    from agents import motion_runner
+    from agents.stages.stage10_simulation import stage10_map_builder as map_builder
     with tempfile.TemporaryDirectory() as tmp:
         try:
             net = build_net(tmp)

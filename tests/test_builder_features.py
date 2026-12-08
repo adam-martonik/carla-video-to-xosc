@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agents import scene_builder
-from agents.road_frame import RoadFrame, lane_offset
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
 FIX = ROOT / "tests" / "fixtures"
 

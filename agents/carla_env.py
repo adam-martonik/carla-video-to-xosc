@@ -34,9 +34,10 @@ import time
 
 import numpy as np
 
-from agents import ego_control, sensor_suite
-from agents.intercept import CutInConfig, CutInController
-from agents.road_frame import RoadFrame
+from agents.stages.stage10_simulation import stage10_ego_control as ego_control
+from agents.stages.stage10_simulation import stage10_sensor_suite as sensor_suite
+from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
+from agents.stages.stage10_simulation.stage10_road_frame import RoadFrame
 
 try:
     import gymnasium as _gym
@@ -575,7 +576,8 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
 
     def reset(self, seed=None, options=None):
         import carla
-        from agents import local_pipeline, map_builder, motion_runner
+        from agents import local_pipeline, motion_runner
+        from agents.stages.stage10_simulation import stage10_map_builder as map_builder
 
         if seed is not None:
             self._rng = np.random.default_rng(seed)
@@ -704,7 +706,7 @@ class CarlaScenarioEnv(_BASE_ENV_CLS):
                     self._spawned_ids.append(p.id)
         motion_runner.spawn_barriers(world, bp_lib, road_pl, self._spawned_ids)
         try:
-            from agents import scenery_builder
+            from agents.stages.stage10_simulation import stage10_scenery_builder as scenery_builder
             scenery_builder.spawn_scenery(world, bp_lib, road_pl, self._spawned_ids)
         except Exception:
             pass

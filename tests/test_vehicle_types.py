@@ -8,16 +8,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import (
-    local_pipeline,
-    motion_runner,
-    scene_builder,
-    scene_spec,
-    sensor_suite,
-    traj_smoothing,
-    vehicle_types,
-    xosc_writer,
-)
+from agents import local_pipeline, motion_runner, scene_builder
+from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
+from agents.stages.stage10_simulation import stage10_sensor_suite as sensor_suite
+from agents.stages.stage11_check_export import stage11_traj_smoothing as traj_smoothing
+from agents.stages.stage10_simulation import stage10_vehicle_types as vehicle_types
+from agents.stages.stage11_check_export import xosc_writer
 
 XSD = Path(__file__).resolve().parent / "fixtures" / "OpenSCENARIO.xsd"
 

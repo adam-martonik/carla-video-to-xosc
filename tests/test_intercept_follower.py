@@ -76,8 +76,8 @@ class TestInterceptFollower(unittest.TestCase):
 
     def test_cutter_steers_into_the_ego_lane_and_stops_steering_after_contact(self):
         from agents import motion_runner
-        from agents.intercept import CutInConfig, CutInController
-        from agents.road_frame import RoadFrame, lane_offset
+        from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
         frame = RoadFrame.straight(300.0)
         d_src, d_dst = lane_offset(2, 1), lane_offset(2, 0)            # net d: left lane -1.75, ego lane -5.25
@@ -111,8 +111,8 @@ class TestInterceptFollower(unittest.TestCase):
 
     def test_overtake_cut_in_with_cruise_speed_ms(self):
         from agents import motion_runner
-        from agents.intercept import CutInConfig, CutInController
-        from agents.road_frame import RoadFrame, lane_offset
+        from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
         frame = RoadFrame.straight(400.0)
         d_src, d_dst = lane_offset(2, 1), lane_offset(2, 0)
@@ -141,8 +141,8 @@ class TestInterceptFollower(unittest.TestCase):
 
     def test_overtake_cut_in_decelerating_ego_contacts_in_window(self):
         from agents import motion_runner
-        from agents.intercept import CutInConfig, CutInController
-        from agents.road_frame import RoadFrame, lane_offset
+        from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
         frame = RoadFrame.straight(500.0)
         d_src, d_dst = lane_offset(2, 1), lane_offset(2, 0)
@@ -169,9 +169,10 @@ class TestInterceptFollower(unittest.TestCase):
         self.assertTrue(6.5 <= t_touch <= 9.5, t_touch)
 
     def test_side_strike_follower_strikes_ego_left_side_with_front_right(self):
-        from agents import contact_analysis, motion_runner
-        from agents.intercept import CutInConfig, CutInController
-        from agents.road_frame import RoadFrame, lane_offset
+        from agents import motion_runner
+        from agents.stages.stage02_crash_analysis import stage02_contact_analysis as contact_analysis
+        from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
         frame = RoadFrame.straight(500.0)
         d_src, d_dst = lane_offset(5, 2), lane_offset(5, 0)

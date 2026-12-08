@@ -38,7 +38,7 @@ from agents.scene_builder.replay import (
     _in_corridor, _replay_agents, _replay_crossroad_agents, _smooth_lane_offsets, enforce_replay_headway,
 )
 from agents.scene_builder.synthetic_traffic import crossroad_traffic_actors, traffic_actors
-from agents.vehicle_types import VEHICLE_HALF_LEN, VEHICLE_TYPES
+from agents.stages.stage07_implant.stage07_vehicle_types import VEHICLE_HALF_LEN, VEHICLE_TYPES
 
 
 def build(spec, out_dir, scene_id="video_interpreter_0000_split", map_source=None):

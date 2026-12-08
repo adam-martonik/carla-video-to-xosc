@@ -129,7 +129,7 @@ class TestRouteFollowerGeometryAndAvoidance(unittest.TestCase):
 
     def test_elevated_car_advances_waypoints_and_ignores_other_levels_and_adjacent_bend_cars(self):
         import types
-        from agents.road_frame import RoadFrame
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame
         _Loc, _Car, _Ctl = self._setup_carla()
         saved = sys.modules.get("carla")
         sys.modules["carla"] = types.SimpleNamespace(Location=_Loc, VehicleControl=_Ctl)
@@ -198,7 +198,7 @@ class TestKinematicAndCleanup(unittest.TestCase):
                 sys.modules["carla"] = saved
 
     def test_extend_route_along_frame_recovers_truncated_route(self):
-        from agents.road_frame import RoadFrame
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame
         class _Loc:
             def __init__(self, x=0.0, y=0.0, z=0.0): self.x, self.y, self.z = x, y, z
         pts = [[float(s), 0.0005 * s * s] for s in range(0, 560, 20)]
@@ -218,7 +218,7 @@ class TestKinematicAndCleanup(unittest.TestCase):
         self.assertAlmostEqual(d_end, d_lane, delta=0.2)
 
     def test_sanitize_straight_route_rebuilds_when_opendrive_jumps_onto_shoulder(self):
-        from agents.road_frame import RoadFrame
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame
         class _Loc:
             def __init__(self, x=0.0, y=0.0, z=0.0): self.x, self.y, self.z = x, y, z
         pts = [[float(s), 0.0005 * s * s] for s in range(0, 560, 20)]
@@ -256,7 +256,7 @@ class TestKinematicAndCleanup(unittest.TestCase):
         self.assertAlmostEqual(gb[0], -7.0 + 0.7, places=2)
 
     def test_sanitize_straight_route_preserves_diverging_branch_path(self):
-        from agents.road_frame import RoadFrame
+        from agents.stages.stage06_map.stage06_road_frame import RoadFrame
         class _Loc:
             def __init__(self, x=0.0, y=0.0, z=0.0): self.x, self.y, self.z = x, y, z
         fr = RoadFrame([[0.0, 0.0], [300.0, 0.0]])

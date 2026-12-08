@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import xosc_export
+from agents.stages.stage11_check_export import xosc_export
 
 XSD = Path(__file__).resolve().parent / "fixtures" / "OpenSCENARIO.xsd"
 

@@ -6,7 +6,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import local_pipeline, road_probes, scene_spec
+from agents import local_pipeline
+from agents.stages.stage01_video_analysis import stage01_road_probes as road_probes
+from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
 
 
 def frames(*a, **k):
@@ -179,7 +181,7 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(spec["traffic"]["left_lane"], 1)
 
     def test_llm_backend_places_images_before_text(self):
-        from agents import llm_backend
+        from agents.stages.stage01_video_analysis import stage01_llm_backend as llm_backend
         content = llm_backend._build_content("question?", [b"img1", b"img2"])
         self.assertEqual([c["type"] for c in content], ["image_url", "image_url", "text"])
         self.assertEqual(content[-1]["text"], "question?")
@@ -223,9 +225,9 @@ class TestPipelineHelpers(unittest.TestCase):
             {"A": 1.0, "B": 0.0, "C": 0.0, "D": 0.0, "E": 0.0, "F": 0.0, "G": 0.0, "H": 0.0},
         ]
         fake_choice.seq = early + early + near_impact + near_impact
-        with mock.patch("agents.video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
-                mock.patch("agents.video_events.lateral_entry_flow", return_value=(0.0, 0.0)), \
-                mock.patch("agents.llm_backend.choice_probabilities", fake_choice):
+        with mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.lateral_entry_flow", return_value=(0.0, 0.0)), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_llm_backend.choice_probabilities", fake_choice):
             crash, err, _ = local_pipeline.analyse_crash_window("v.mp4", 6.5, 24.0, fps=3.0, span=1.2)
         self.assertIsNone(err)
         self.assertEqual(crash["first_vehicle"]["approach"], "merging_from_left")
@@ -236,7 +238,7 @@ class TestPipelineHelpers(unittest.TestCase):
     def test_video_events_grab_frames_caches_and_crops_bottom(self):
         import cv2
         import numpy as np
-        from agents import video_events
+        from agents.stages.stage01_video_analysis import stage01_video_events as video_events
         video_events._VIDEO_META.clear()
         video_events._FRAME_CACHE.clear()
         with tempfile.TemporaryDirectory() as tmp:
@@ -273,7 +275,7 @@ class TestPipelineHelpers(unittest.TestCase):
 
     def test_video_events_detects_v3_replay_and_moving_approach(self):
         import os
-        from agents import video_events
+        from agents.stages.stage01_video_analysis import stage01_video_events as video_events
         v3 = Path(__file__).resolve().parents[1] / "data" / "user_videos" / "v3" / "v3.mp4"
         if not os.path.exists(v3):
             self.skipTest("v3.mp4 not present")
@@ -285,7 +287,7 @@ class TestPipelineHelpers(unittest.TestCase):
 
     def test_lateral_entry_flow_detects_v3_left_to_right(self):
         import os
-        from agents import video_events
+        from agents.stages.stage01_video_analysis import stage01_video_events as video_events
         v3 = Path(__file__).resolve().parents[1] / "data" / "user_videos" / "v3" / "v3.mp4"
         if not os.path.exists(v3):
             self.skipTest("v3.mp4 not present")
@@ -299,9 +301,9 @@ class TestPipelineHelpers(unittest.TestCase):
                 return {"A": 0.1, "B": 0.35, "C": 0.45, "D": 0.05, "E": 0.05}
             return {k: (1.0 if k == "B" else 0.0) for k in letters}
 
-        with mock.patch("agents.video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
-                mock.patch("agents.video_events.lateral_entry_flow", return_value=(200.0, 20.0)), \
-                mock.patch("agents.llm_backend.choice_probabilities", right_biased):
+        with mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.lateral_entry_flow", return_value=(200.0, 20.0)), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_llm_backend.choice_probabilities", right_biased):
             crash, err, _ = local_pipeline.analyse_crash_window("v.mp4", 4.5, 10.0, roads={"intersection": 0.7})
         self.assertIsNone(err)
         self.assertEqual(crash["first_vehicle"]["approach"], "crossing_from_left")
@@ -329,9 +331,9 @@ class TestPipelineHelpers(unittest.TestCase):
                 return {"A": 0.20, "B": 0.26, "C": 0.22, "D": 0.05, "E": 0.27}
             return {k: (1.0 if k == "B" else 0.0) for k in letters}
 
-        with mock.patch("agents.video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
-                mock.patch("agents.video_events.lateral_entry_flow", return_value=(279.4, 130.6)), \
-                mock.patch("agents.llm_backend.choice_probabilities", split_votes):
+        with mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.lateral_entry_flow", return_value=(279.4, 130.6)), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_llm_backend.choice_probabilities", split_votes):
             crash, err, _ = local_pipeline.analyse_crash_window("v.mp4", 4.55, 10.0, roads={"intersection": 0.72})
         self.assertIsNone(err)
         self.assertEqual(crash["first_vehicle"]["approach"], "crossing_from_left")
@@ -368,9 +370,9 @@ class TestPipelineHelpers(unittest.TestCase):
                     {"A": 0.10, "B": 0.05, "C": 0.85, "D": 0.0, "E": 0.0, "F": 0.0, "G": 0.0, "H": 0.0}
             return {k: (1.0 if k == "A" else 0.0) for k in letters}
 
-        with mock.patch("agents.video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
-                mock.patch("agents.video_events.lateral_entry_flow", return_value=(49.8, 6.9)), \
-                mock.patch("agents.llm_backend.choice_probabilities", crossing_votes):
+        with mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.grab_frames", lambda *a, **k: [b"jpg"]), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_video_events.lateral_entry_flow", return_value=(49.8, 6.9)), \
+                mock.patch("agents.stages.stage02_crash_analysis.stage02_llm_backend.choice_probabilities", crossing_votes):
             crash, err, _ = local_pipeline.analyse_crash_window("v.mp4", 14.2, 29.0, roads={"intersection": 0.33}, fps=3.0, span=1.2)
         self.assertIsNone(err)
         self.assertEqual(crash["first_vehicle"]["approach"], "crossing_from_left")
@@ -382,7 +384,7 @@ class TestPipelineHelpers(unittest.TestCase):
 
     def test_ego_motion_metrics_detects_stopped_ego_on_2_and_moving_on_v1_v3(self):
         import os
-        from agents import video_events
+        from agents.stages.stage01_video_analysis import stage01_video_events as video_events
         v2 = Path(__file__).resolve().parents[1] / "data" / "user_videos" / "2.mp4"
         v1 = Path(__file__).resolve().parents[1] / "data" / "user_videos" / "v1" / "v1.mp4"
         if not os.path.exists(v2) or not os.path.exists(v1):
@@ -486,10 +488,10 @@ class TestPipelineHelpers(unittest.TestCase):
 
         seq_masks = [(ll_yel, ll_yel)] + [(ll_occ, ll_occ)] * 5
         with mock.patch.object(road_probes.video_events, "grab_frames", return_value=[enc(im_yel)] + [enc(im_occ)] * 5), \
-                mock.patch("agents.lane_lines.model_masks", side_effect=seq_masks):
+                mock.patch("agents.stages.stage01_video_analysis.stage01_lane_lines.model_masks", side_effect=seq_masks):
             self.assertGreaterEqual(road_probes.yellow_line_left_score("v.mp4", 15.0, t_crash=14.0, n=6), 0.25)
         with mock.patch.object(road_probes.video_events, "grab_frames", return_value=[enc(im_wht)] * 4), \
-                mock.patch("agents.lane_lines.model_masks", return_value=(ll_yel, ll_yel)):
+                mock.patch("agents.stages.stage01_video_analysis.stage01_lane_lines.model_masks", return_value=(ll_yel, ll_yel)):
             self.assertEqual(road_probes.yellow_line_left_score("v.mp4", 15.0, t_crash=10.0, n=4), 0.0)
 
     def test_apply_crash_preserves_uncovered_traffic_bins_with_partial_bg_tracked(self):
@@ -530,7 +532,7 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertEqual(road_probes.estimate_environment("v.mp4", 10.0), {"time_of_day": "night", "weather": "clear"})
 
     def test_llm_backend_selective_thinking_payloads_and_parsers(self):
-        from agents import llm_backend
+        from agents.stages.stage01_video_analysis import stage01_llm_backend as llm_backend
 
         posted = []
 
@@ -603,7 +605,7 @@ class TestPipelineHelpers(unittest.TestCase):
             self.assertEqual(posted[-1]["chat_template_kwargs"], {"enable_thinking": True})
 
     def test_llm_backend_choice_and_yes_parsers_edge_cases(self):
-        from agents import llm_backend
+        from agents.stages.stage01_video_analysis import stage01_llm_backend as llm_backend
         self.assertEqual(llm_backend._parse_yes_no("NO."), 0.0)
         self.assertEqual(llm_backend._parse_yes_no("YES. There is no barrier on the right."), 1.0)
         self.assertEqual(llm_backend._parse_yes_no("Looking closely, the answer is NO"), 0.0)
@@ -614,7 +616,7 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(llm_backend._parse_choice_letter("unclear", "ABCD"), {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.25})
 
     def test_llm_backend_ensure_server_flags(self):
-        from agents import llm_backend
+        from agents.stages.stage01_video_analysis import stage01_llm_backend as llm_backend
         captured = {}
 
         class _FakeProc:
@@ -658,8 +660,8 @@ class TestPipelineHelpers(unittest.TestCase):
             seen["think"] = kw.get("think")
             return "SPEED=45MPH Two lanes ahead."
 
-        with mock.patch("agents.video_events.grab_frames", fake_grab), \
-                mock.patch("agents.llm_backend.chat", fake_chat):
+        with mock.patch("agents.stages.stage01_video_analysis.stage01_video_events.grab_frames", fake_grab), \
+                mock.patch("agents.stages.stage01_video_analysis.stage01_llm_backend.chat", fake_chat):
             caps = local_pipeline.caption_timeline("v.mp4", 2.0, 2.0)
         self.assertEqual(len(caps), 4)
         self.assertEqual(seen["width"], 896)

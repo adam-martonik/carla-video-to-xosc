@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents.contact_analysis import contact_direction, contact_zone, pair_contact_zones, zones_compatible
+from agents.stages.stage02_crash_analysis.stage02_contact_analysis import contact_direction, contact_zone, pair_contact_zones, zones_compatible
 
 
 class TestContactDirection(unittest.TestCase):

@@ -157,23 +157,23 @@ This project is **open-source** and licensed under the **MIT License**. See the 
 🚀 **Let’s build safer AV systems together!** 🚗💨  
 
 ## Pipeline stages
-The video -> scenario pipeline runs in 11 stages, each in its own module:
+The video -> scenario pipeline runs in 11 stages, each in its own folder under `agents/stages/` (with shared stage utilities in `agents/stages/common/` and backward-compatible entry points/shims in `agents/local_pipeline/`, `agents/scene_builder/`, and `agents/motion_runner/`):
 
-| # | Stage | Module |
+| # | Stage | Folder |
 |---|---|---|
-| 1 | Video analysis (ego motion, tracking, crash moment, HUD speed, road probes) | `agents/local_pipeline/video_analysis.py` |
-| 2 | Crash analysis (3D tracker, crash window, contact parts, vehicle types) | `agents/local_pipeline/crash_analysis.py` |
-| 3 | Road interpretation (curve, lane profile, forks) | `agents/local_pipeline/road_interpretation.py` |
-| 4 | Actor interpretation -> scene spec | `agents/local_pipeline/actor_interpretation.py` |
-| 5 | Corner case (what happens, independent of any map) -> `CornerCase` | `agents/scene_builder/corner_case.py` |
-| 6 | Map (road geometry + .net.xml); `GeneratedMap` today, any object with `build(ctx)` via `scene_builder.build(..., map_source=...)` | `agents/scene_builder/maps/` |
-| 7 | Implant the corner case onto the map (ego, actors, expectations); uses only `maps/road_model.py` | `agents/scene_builder/implant.py`, `implant_actors.py`, `expectations.py` |
-| 8 | Background traffic (measured replay + 2D deconfliction) | `agents/scene_builder/background.py` |
-| 9 | Output (`_scene_obj.txt`, `_motion.json`, `_spec.json`) | `agents/scene_builder/output.py` |
-| 10 | Simulation in CARLA (`SimSession`: setup / simulate / finish) | `agents/motion_runner/session.py` |
-| 11 | Check & export | `agents/local_pipeline/phase2.py` |
+| 1 | Video analysis (ego motion, tracking, crash moment, HUD speed, road probes) | `agents/stages/stage01_video_analysis/` |
+| 2 | Crash analysis (3D tracker, crash window, contact parts, vehicle types) | `agents/stages/stage02_crash_analysis/` |
+| 3 | Road interpretation (curve, lane profile, forks, environment) | `agents/stages/stage03_road_interpretation/` |
+| 4 | Actor interpretation -> scene spec | `agents/stages/stage04_actor_interpretation/` |
+| 5 | Corner case (what happens, independent of any map) -> `CornerCase` | `agents/stages/stage05_corner_case/` |
+| 6 | Map (road geometry + .net.xml); `GeneratedMap` today, any object with `build(ctx)` via `scene_builder.build(..., map_source=...)` | `agents/stages/stage06_map/` |
+| 7 | Implant the corner case onto the map (ego, actors, expectations); uses only `stage06_map/road_model.py` | `agents/stages/stage07_implant/` |
+| 8 | Background traffic (measured replay + 2D deconfliction) | `agents/stages/stage08_background/` |
+| 9 | Output (`_scene_obj.txt`, `_motion.json`, `_spec.json`) | `agents/stages/stage09_output/` |
+| 10 | Simulation in CARLA (`SimSession`: setup / simulate / finish) | `agents/stages/stage10_simulation/` |
+| 11 | Check & export | `agents/stages/stage11_check_export/` |
 
-`phase1()` runs 1-4 and then `scene_builder.build()` (5-9); `phase2()` runs 10-11.
+`phase1()` (`agents/local_pipeline/phase1.py`) runs 1-4 and then `scene_builder.build()` (5-9); `phase2()` (`agents/stages/stage11_check_export/phase2.py`) runs 10-11.
 
 ## Movement stage (added)
 After the object layout and scene generation, `agents/motion_stage.py` adds what the public repo lacks: movement.

@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import traj_smoothing as ts
+from agents.stages.stage11_check_export import stage11_traj_smoothing as ts
 
 
 class TestHampel(unittest.TestCase):

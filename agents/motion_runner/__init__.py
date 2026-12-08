@@ -22,10 +22,10 @@ Package layout (formerly the single module agents/motion_runner.py; every name b
   cli          the command line (python -m agents.motion_runner)
 """
 # names the old module imported at top level (other modules and tests reach them as motion_runner.X)
-from agents.intercept import CutInConfig, CutInController
-from agents.road_frame import RoadFrame
-from agents.vehicle_types import DASHCAM_MOUNTS, VEHICLE_BLUEPRINTS, resolve_carla_blueprint
-from agents.xosc_export import TRAJ_SUFFIX, TrajectoryRecorder
+from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
+from agents.stages.stage10_simulation.stage10_road_frame import RoadFrame
+from agents.stages.stage10_simulation.stage10_vehicle_types import DASHCAM_MOUNTS, VEHICLE_BLUEPRINTS, resolve_carla_blueprint
+from agents.stages.stage11_check_export.xosc_export import TRAJ_SUFFIX, TrajectoryRecorder
 
 from agents.motion_runner.constants import (  # noqa: F401
     DT,

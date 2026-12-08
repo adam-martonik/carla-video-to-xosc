@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import vehicle_tracker
+from agents.stages.stage02_crash_analysis import stage02_vehicle_tracker as vehicle_tracker
 
 
 def _obs(t, box, x, z, label="black car", vtype="car", color="black"):

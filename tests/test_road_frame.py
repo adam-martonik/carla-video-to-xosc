@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents.road_frame import RoadFrame, lane_offset
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
 
 def left_arc(radius=200.0, angle_deg=90.0, step=2.0):

@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from agents import road_curve
+from agents.stages.stage03_road_interpretation import road_curve
 
 V1 = ROOT / "data" / "user_videos" / "v1" / "v1.mp4"
 

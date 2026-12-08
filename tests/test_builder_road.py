@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents.road_frame import RoadFrame
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame
 from agents.scene_builder import Road
 
 

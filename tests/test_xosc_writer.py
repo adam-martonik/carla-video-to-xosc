@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import xosc_writer
+from agents.stages.stage11_check_export import xosc_writer
 
 XSD = Path(__file__).resolve().parent / "fixtures" / "OpenSCENARIO.xsd"
 

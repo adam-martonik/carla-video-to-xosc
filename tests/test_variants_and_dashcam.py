@@ -13,18 +13,14 @@ from types import SimpleNamespace as NS
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from agents import (
-    intercept,
-    local_pipeline,
-    map_builder,
-    motion_runner,
-    scenario_check,
-    scenario_variants,
-    scene_builder,
-    scene_spec,
-    xosc_export,
-)
-from agents.road_frame import RoadFrame, lane_offset
+from agents import local_pipeline, motion_runner, scene_builder
+from agents.stages.stage10_simulation import stage10_intercept as intercept
+from agents.stages.stage10_simulation import stage10_map_builder as map_builder
+from agents.stages.stage11_check_export import scenario_check
+from agents.stages.stage11_check_export import scenario_variants
+from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
+from agents.stages.stage11_check_export import xosc_export
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
 FIX = ROOT / "tests" / "fixtures"
 RESULTS = ROOT / "results"

@@ -16,17 +16,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from agents import (
-    carla_env,
-    ego_control,
-    intercept,
-    local_pipeline,
-    map_builder,
-    motion_runner,
-    scene_builder,
-    sensor_suite,
-)
-from agents.road_frame import RoadFrame
+from agents import carla_env, local_pipeline, motion_runner, scene_builder
+from agents.stages.stage10_simulation import stage10_ego_control as ego_control
+from agents.stages.stage10_simulation import stage10_intercept as intercept
+from agents.stages.stage10_simulation import stage10_map_builder as map_builder
+from agents.stages.stage10_simulation import stage10_sensor_suite as sensor_suite
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame
 
 FIX = ROOT / "tests" / "fixtures"
 

@@ -8,7 +8,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import camera_geom, vehicle_classifier, vehicle_tracks
+from agents.stages.stage04_actor_interpretation import stage04_camera_geom as camera_geom
+from agents.stages.stage02_crash_analysis import stage02_vehicle_classifier as vehicle_classifier
+from agents.stages.stage04_actor_interpretation import stage04_vehicle_tracks as vehicle_tracks
 
 
 class TestVehicleClassifier(unittest.TestCase):

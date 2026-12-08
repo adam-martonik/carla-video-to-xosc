@@ -11,8 +11,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from agents import lane_profile, local_pipeline, motion_runner, scene_builder, scene_spec
-from agents.road_frame import RoadFrame, lane_offset
+from agents import local_pipeline, motion_runner, scene_builder
+from agents.stages.stage03_road_interpretation import stage03_lane_profile as lane_profile
+from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
+from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
 
 
 def sample(t, n, conf=0.8):
@@ -189,7 +191,7 @@ class TestBuilderProfile(unittest.TestCase):
 def xodr_lanes(spec):
     """Build the scene, export the map and apply the lane sections; returns (plan, parsed lane sections, laneOffsets)."""
     import xml.etree.ElementTree as ET
-    from agents import map_builder
+    from agents.stages.stage10_simulation import stage10_map_builder as map_builder
     tmp, plan, agents, net = build(spec)
     x = map_builder.net_to_xodr(os.path.join(tmp.name, "lp.net.xml"), os.path.join(tmp.name, "lp.xodr"))
     n = map_builder.apply_lane_sections(x, plan["road"]["sections"], RoadFrame(plan["road"]["centerline"]).length)
@@ -318,7 +320,7 @@ class TestPipelineProfile(unittest.TestCase):
 
 class TestDetectorCounting(unittest.TestCase):
     def test_ego_lane_is_the_strongest_plausible_pair_and_other_lines_must_fit_the_lane_grid(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         d_ref = 100.0                                         # lane 300 px = 3 x depth
         peaks = [(-200.0, 0.5), (100.0, 0.6), (400.0, 1.0), (450.0, 0.1), (700.0, 0.9), (820.0, 0.4)]
         lanes, n_left, lane, xl = lane_lines.count_lanes(peaks, 480.0, d_ref)
@@ -326,11 +328,11 @@ class TestDetectorCounting(unittest.TestCase):
         self.assertEqual((lanes, n_left), (3, 2))             # 820 px is 0.4 lane beyond: a guard rail, not a lane
 
     def test_no_plausible_ego_lane_is_a_reason(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         self.assertIsInstance(lane_lines.count_lanes([(470.0, 1.0), (490.0, 1.0)], 480.0, 100.0), str)
 
     def test_one_lane_ratio_per_video_and_soft_probabilities(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         rows = [{"t": 0.5 * i, "ratio": r, "lines_lanes": 1, "extent_left": 1.5 * 3.0, "extent_right": 0.5 * 3.0}
                 for i, r in enumerate((3.0, 3.0, 2.9, 3.1, 9.0))]     # one wrong ego lane does not change the ratio
         out = lane_lines.finish_timeline(rows)
@@ -339,13 +341,13 @@ class TestDetectorCounting(unittest.TestCase):
         self.assertAlmostEqual(sum(out[0]["probs"].values()), 1.0, places=3)
 
     def test_implausible_ratio_is_limited_to_a_real_camera_height(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         rows = [{"t": float(i), "ratio": 4.5, "extent_left": 9.0, "extent_right": 0.0} for i in range(3)]
         out = lane_lines.finish_timeline(rows)
         self.assertAlmostEqual(out[0]["road_lanes"], 1.0 + 9.0 / lane_lines.RATIO_RANGE[1] - 0.5, places=2)
 
     def test_change_side_is_where_the_road_narrowed(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         rows = [{"t": t, "lanes_left": 2.0 if t < 5 else 2.0, "lanes_right": 2.0 if t < 5 else 0.0} for t in range(10)]
         self.assertEqual(lane_lines.change_side(rows, 4.0, 5.0), "right")
         rows = [{"t": t, "lanes_left": 3.0 if t < 5 else 1.0, "lanes_right": 0.0} for t in range(10)]
@@ -413,7 +415,7 @@ class TestBranches(unittest.TestCase):
 
 class TestVehicleEvidence(unittest.TestCase):
     def test_cars_count_only_on_the_ego_road_parallel_and_in_range(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         car = lambda x, z=15.0, ar=1.4: {"X": x, "Z": z, "ar": ar}
         self.assertEqual(lane_lines.vehicle_lane(car(-4.0), True), ("left", 1))
         self.assertEqual(lane_lines.vehicle_lane(car(-7.6), True), ("left", 2))
@@ -424,7 +426,7 @@ class TestVehicleEvidence(unittest.TestCase):
         self.assertIsNone(lane_lines.vehicle_lane(car(0.8), True))            # in the ego lane
 
     def test_vehicles_raise_the_lanes_the_road_surface_missed(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         rows = [{"t": 1.0, "lanes_left": 0.2, "lanes_right": 0.0, "road_lanes": 1.2, "probs": lane_lines.count_probs(1.2)},
                 {"t": 5.0, "lanes_left": 0.1, "lanes_right": 0.0, "road_lanes": 1.1, "probs": lane_lines.count_probs(1.1)}]
         lane_lines.apply_vehicle_evidence(rows, [{"t": 1.2, "left": 2, "right": 0}])
@@ -435,7 +437,7 @@ class TestVehicleEvidence(unittest.TestCase):
 
 class TestForkPreservationAndChangeSide(unittest.TestCase):
     def test_change_side_bridges_missing_gap_and_respects_right_barrier(self):
-        from agents import lane_lines
+        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
         # Mirrors results/1/lane_timeline.json: lanes_left drops 3.8->1.0 earlier in seg 1,
         # while t=4.6..5.1 are None and right has brief frontage bleed at 6.1..6.6
         rows = [

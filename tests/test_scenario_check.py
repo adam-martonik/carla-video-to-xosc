@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents import scenario_check
+from agents.stages.stage11_check_export import scenario_check
 
 EXPECT = {"type": "collision", "actors": ["v1", "v2"], "time_s": 7.0, "contact": "side", "window_s": 1.5}
 
@@ -142,7 +142,7 @@ if __name__ == "__main__":
 
 class TestReplayInTheWay(unittest.TestCase):
     def test_replayed_vehicles_in_any_unintended_collision_are_flagged(self):
-        from agents.scenario_check import replay_in_the_way
+        from agents.stages.stage11_check_export.scenario_check import replay_in_the_way
         plan = {"agents": {"v1": {}, "v2": {}, "v5": {"replay": "r3"}, "v6": {"replay": "r4"}, "v7": {}}}
         expect = {"actors": ["v1", "v2"], "time_s": 8.0, "window_s": 1.5}
         events = [{"actor": "v2", "other_actor": "v5", "t_sim": 4.5},     # the cut-in car hits a replayed car: out
