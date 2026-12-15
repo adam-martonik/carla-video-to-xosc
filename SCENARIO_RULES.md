@@ -1,6 +1,6 @@
 # Scenario Generation & Simulation Rules
 
-These rules are mandatory invariants for the `carla-video-to-xosc` pipeline (`agents/vehicle_tracks.py`, `agents/local_pipeline/`, `agents/scene_builder/`, `agents/map_builder.py`, `agents/scenery_builder.py`, `agents/motion_runner/`, `agents/carla_env.py`, and `agents/scenario_check.py`).
+These rules are mandatory invariants for the `carla-video-to-xosc` pipeline (`agents/stages/`, `agents/vehicle_tracks.py`, `agents/local_pipeline/`, `agents/scene_builder/`, `agents/map_builder.py`, `agents/scenery_builder.py`, `agents/motion_runner/`, `agents/carla_env.py`, and `agents/scenario_check.py`).
 
 ## 1. Spawn at `t = 0` with Full-Scenario Decided Paths
 - **Begin-of-simulation spawning only**: Every vehicle in a scenario MUST be spawned at `t = 0.0`. Mid-simulation spawning (`spawn_at_s > 0` / `pending_spawns`) is forbidden.
@@ -29,3 +29,22 @@ These rules are mandatory invariants for the `carla-video-to-xosc` pipeline (`ag
   - Measured lane widths, road shape and smooth curvature transitions, elevation and vertical grade profiles (correctly oriented across two-way carriageways and composed with fork ramps), shoulders, physical roadside barriers/guardrails, and intersection layout.
 - **No decorative scenery**: Do NOT spawn decorative buildings, cities, trees, bushes, rocks, poles, fences, or off-road parked-lot props that do not change driving or perception dynamics.
 - **Essential occlusion structures only**: A static non-vehicle structure (e.g., a building or wall) may be spawned **only** when explicitly designated as an essential sightline occluder for the scenario event AND verified via real UE5 `bounding_box` inspection in CARLA to stay strictly outside all drivable lanes, shoulders, fork branches, and intersection boxes (`>= 2.5 m` clearance).
+
+## 5. No GPS
+- **Never use GPS**: No stage may read, estimate or use GPS coordinates, whether from a dashcam overlay, video metadata or any other source.
+- **No location lookups**: Do NOT identify the real place or fetch its road from a map service (e.g. OpenStreetMap). Road geometry comes from what is visible in the video, or from a map the user supplies for stage 3.
+- **Overlay speed is allowed**: The speed printed in the overlay may be read. GPS digits next to it must be discarded.
+
+## 6. Sequential and Independent Stages
+- **Sequential**: The stages in `agents/stages/` run in one fixed order: perception, corner case, map, imprint, simulation. A stage MUST NOT need the output of a later stage, and each stage can be run on its own once its input files exist.
+- **Independent**: A stage MUST NOT import code from another stage or from the repository outside its own folder. A code change in one stage must not require a change in another.
+- **Files are the only contract**: Stages exchange data only through the files described in `agents/stages/README.md`. If a file format has to change, update its writer, its readers and that README together.
+- **Imprinting stays its own stage**: Placing the corner case onto the map MUST remain separate from generating the map, so that other maps can be used.
+- `tests/test_stage_independence.py` checks independence and must pass.
+
+## 7. No Assumptions About the Corner Case
+- **Evidence only**: Everything the pipeline states about the corner case MUST come from evidence in the video (or from a scene description the user supplies). What the evidence does not show is recorded as `unknown`, never filled in with a likely value.
+- **No assumed crash**: Do NOT assume that a collision happens. A near miss, a miss and no event at all are equally valid results.
+- **No assumed aggressor**: Do NOT assume that there is an aggressor, which vehicle it is, or that the camera car is involved.
+- **No default crash type**: Do NOT fall back to a type of crash (cut-in, rear-end, crossing, ...) or to typical impact zones when the type is unclear.
+- **No bending to fit**: Do NOT change the road, the actors or their manoeuvres so that the scene fits a known type of corner case.
