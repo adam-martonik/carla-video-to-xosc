@@ -1,36 +1,9 @@
-"""Phase 2 (CARLA): stage 5 on a scene or on all its variants, the straight-road fallback and the text report."""
+"""Phase 2 (CARLA): stage 5 on a scene or on all its variants, and the text report."""
 import json
 import os
 
-from agents.local_pipeline.common import SCENE_ID, _load, _save, log
+from agents.local_pipeline.common import road_words, SCENE_ID, _load, _save, log
 from agents.stages.stage5_simulation.scene import _connect_carla, _road_map_signature, load_scene_map, simulate_scene
-
-
-def _load_map_with_fallback(client, out):
-    """Build and load the OpenDRIVE map of the scene. A curved road that CARLA rejects is rebuilt straight (same scene, straight
-    centre line) and the reason is returned; a straight road that fails raises."""
-    from agents import scene_builder
-    plan_fn = os.path.join(out, SCENE_ID + "_motion.json")
-    with open(plan_fn, encoding="utf-8") as f:
-        road = (json.load(f).get("road") or {})
-    try:
-        load_scene_map(client, out, SCENE_ID)
-        return None
-    except Exception as e:
-        curved = len(road.get("centerline") or []) > 2
-        if not curved:
-            raise
-        reason = "CARLA rejected the curved map (%s): rebuilt with a straight road" % str(e)[:120]
-        log(reason)
-    spec_fn = os.path.join(out, SCENE_ID + "_spec.json")
-    with open(spec_fn, encoding="utf-8") as f:
-        spec = json.load(f)
-    spec["road"]["centerline"] = None
-    spec["road"]["curve_note"] = reason
-    spec.setdefault("notes", []).append(reason)
-    scene_builder.build(spec, out, SCENE_ID)
-    load_scene_map(client, out, SCENE_ID)
-    return reason
 
 
 def phase2(out, max_iter=8, record_video=False, camera="chase", dashcam=False, dashcam_mode="colliders",
@@ -43,13 +16,14 @@ def phase2(out, max_iter=8, record_video=False, camera="chase", dashcam=False, d
         log("CARLA is not reachable: start the editor, press Play, then run again with --sim-only")
         return None
 
-    fallback = None if skip_map_load else _load_map_with_fallback(c, out)
+    if not skip_map_load:
+        load_scene_map(c, out, SCENE_ID)          # a road that CARLA rejects is an error, it is never replaced by another one
     return simulate_scene(
         out, SCENE_ID, max_iter=max_iter, record_video=record_video, camera=camera,
         dashcam=dashcam, dashcam_mode=dashcam_mode, ego_on_collider=ego_on_collider,
         sensors=sensors, sensor_res=sensor_res, save_sensors=save_sensors,
         control_mode=control_mode, control_actor=control_actor, action_space=action_space,
-        controller=controller, adversarial_cutter=adversarial_cutter, map_fallback=fallback,
+        controller=controller, adversarial_cutter=adversarial_cutter,
     )
 
 
@@ -121,7 +95,7 @@ def report(out, spec, ready):
                 v.get("id", "-"), v.get("road", "-"), v.get("timing", "-"),
                 env_v.get("time_of_day", "day"), env_v.get("weather", "clear"), v.get("expected_outcome", "-")))
         lines.append("Scene: %s road, %d lanes per direction; ego %s at %.0f km/h (%s, %s lane)" % (
-            spec["road"]["type"], spec["road"]["lanes_per_direction"], spec["ego"]["type"], spec["ego"]["speed_kmh"],
+            road_words(spec["road"]), spec["road"]["lanes_per_direction"], spec["ego"]["type"], spec["ego"]["speed_kmh"],
             spec["ego"]["behavior"], spec["ego"]["lane"]))
         for a in spec["actors"]:
             lines.append("  actor %s: %s %s, %s %s lane %s, %s, %.0f m, %.0f km/h" % (
@@ -176,8 +150,9 @@ def report(out, spec, ready):
             lines.append("  sensor mosaic video: " + os.path.basename(ready["sensor_video_path"]))
         if ready.get("sensor_data_dir"):
             lines.append("  sensor dataset dir: " + ready["sensor_data_dir"])
-        if ready.get("map_fallback"):
-            lines.append("  note: " + ready["map_fallback"])
+        motion = os.path.join(out, SCENE_ID + "_motion.json")
+        for why in (_load(motion).get("incomplete") or []) if os.path.exists(motion) else []:
+            lines.append("  incomplete: " + why)
         if ready.get("xosc"):
             lines.append("  exported: " + ready["xosc"])
     txt = "\n".join(lines)

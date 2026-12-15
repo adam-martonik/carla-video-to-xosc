@@ -22,8 +22,8 @@ python -m agents.stages.stage4_imprint --out results/1
 python -m agents.stages.stage5_simulation --out results/1       # needs CARLA
 ```
 
-`python -m agents.local_pipeline` runs all five. It also does what takes more than one stage: rebuilding a curved road that CARLA
-rejects as a straight one, and the variants.
+`python -m agents.local_pipeline` runs all five. It also does what takes more than one stage: the variants.
+A road that CARLA rejects is an error; it is never replaced by another one.
 
 ## Rules
 
@@ -33,33 +33,70 @@ rejects as a straight one, and the variants.
   If the form itself has to change, raise `version` in the writer and the reader.
 - `tests/test_stage_independence.py` checks this: it also imports every stage with the other four absent.
 
+## The road in `_spec.json`
+
+There are no road types. `road` describes the road the ego car drives on (lanes, curve, lane profile, edges), and `road.features` lists
+what joins, leaves or crosses it, in any number and combination. Nothing is built that is not listed.
+
+| `kind` | Keys |
+|---|---|
+| `junction` | `arms` (the other roads), `through` (the ego road goes on behind it; `false` at the end of a T), `signals` |
+| `roundabout` | the same, plus `radius_m` (inner edge) and `lanes` (in the ring) |
+| `on_ramp`, `exit` | `side`, `lanes`, `length_m` (of the extra lane), `rise_m` (height of the far end) |
+| `crossing_road` | a bridge: `angle_deg`, `height_m` (above the ego road; negative: the ego car is on the bridge), `lanes`, `lanes_opposite`, and `crosses`: `left` or `right` when it only crosses the road that runs on that side of the ego road (missing: it crosses the ego road) |
+
+When the road splits, the section of `road.lane_profile` that begins there has `branch: {"side", "rise_m"}`: the lanes that **leave the
+ego road**. If the ego car takes a ramp on the right, the highway is the `left` branch, and a ramp that climbs shows as a rising
+`elevation_profile` with a negative `rise_m`. Oncoming lanes stay with the road on the left.
+
+`ego.lane_changes: [{"at_m", "lanes"}]` lists the lanes the ego car changes to (+ = left); it is missing when the car keeps its lane.
+
+- `at_m`: distance from where the ego car starts. `null`: not known, or the event happens there and fixes it.
+- An arm is `{"angle_deg", "lanes", "lanes_opposite"}`: 0 is straight on, 90 left, -90 right; `lanes` lead to the junction, `lanes_opposite` away.
+- `evidence`: `measured` (from the paths of other cars), `seen` (recognised, size estimated) or `unknown`.
+- `replay[].path` is measured along the ego car's road. When it drives into a roundabout: along the road in front of it and straight on.
+- `offset_m`, on a roundabout: how far its middle lies to the left of the ego road; on one of its arms: to the left of that road, looking away
+  from the ring. Missing: the road points at the middle. `ego_exit_deg`: the arm the ego car takes.
+- `assumed`, on a feature or an arm, names the sizes nothing in the video tells (`at_m`, `angle_deg`, `height_m`, `lanes`, `gap_m`): a usual value was used.
+- `road.opposite: {"lanes", "gap_m"}`: a carriageway for the oncoming traffic, behind a wall on the left of a one-way road, `gap_m` from its lanes.
+  Missing when no such road was seen.
+- `duration_s` (not in `road`): how long a drive without an event is simulated.
+- `road.unknown` lists what stayed unclear in the video and was not built, every size that was assumed, and doubts about the lane count.
+- `road.graph` replaces all of this by a network written out by hand: `{"nodes": [{"id", "x", "y", "z"}], "roads": [{"id", "from", "to",
+  "line", "lanes", "lanes_opposite"}], "ego_road"}` (`stage3_map/graph.py`).
+
+Descriptions from before this form existed (`"type": "crossroad"`) are converted when they are read.
+
 ## `_case.json`: what happens, independent of any map
 
-`version` (1), `spec` (the scene description), `event_actor_id` / `event_actor2_id` (ids in `spec.actors`, or null), `third_party`
-(the crash is between those two, not with the ego car), `needs_junction`, `straight_tp_cross`, `straight_tp_ltap`,
-`crossroad_tp_straight` (kinds of third-party crash), `ego_speed_ms`, `event_time_s`, `ego_start_s` (distance along the road where
-the ego car starts), `aggressor_time_offset_s`, `aggressor_long_offset_m`, `time_shift_s`.
+`version` (2), `spec` (the scene description), `event_actor_id` / `event_actor2_id` (ids in `spec.actors`, or null), `third_party`
+(the crash is between those two, not with the ego car), `ego_speed_ms`, `event_time_s`, `ego_start_s` (distance along the road where
+the ego car starts), `aggressor_time_offset_s`, `aggressor_long_offset_m`, `time_shift_s`. It says nothing about the road the case needs.
 
-## `_map.json`: the road, and how to use your own
+## Your own map
 
-Skip stage 3 and put your own `<scene>_map.json` and `<scene>.net.xml` into the folder; stage 4 imprints the corner case on it.
-From Python: `scene_builder.build(spec, out, scene_id, map_stage=my_function)`.
+```sh
+python -m agents.stages.stage3_map --out results/1 --net my.net.xml      # or --xodr my.xodr; --ego-road <road id> to choose the road
+```
 
-Coordinates are those of the SUMO net (x east, y north, metres). Lanes are counted from the right, 0 = right-most.
+The lanes are read from the file, so any map works: stage 4 looks for a way through it that has what the case needs and imprints the
+case there.
+
+## `_map.json`: the road as built
+
+Coordinates are those of the SUMO net (x east, y north, z up, metres). Lanes are counted from the right, 0 = right-most.
 
 | Key | Meaning |
 |---|---|
-| `version` | 1 |
-| `kind` | `"straight"` (any single road, also curved) or `"crossroad"` (4-way) |
-| `lanes`, `lanes_opposite`, `lane_width_m`, `one_way` | `lanes` = the widest extent in the ego direction |
-| `ego_lane` | lane the ego car starts in |
-| `shoulder_m` | paved shoulder; crossing cars start and end on it |
-| `centerline`, `length_m`, `end_s` | straight only: points of the line between the two directions, its length, last usable distance |
-| `sections` | straight only: `[{"s0", "s1", "n", "m"}]`, `n` lanes from `s0` to `s1`, `m` lanes missing on the left; one entry if constant. A section where a branch leaves also has `"branch": {"side", "rise_m"}` |
-| `split`, `branch_shape` | index of the section with the branch, or null; how it pulls away and climbs (`diverge_d_m`, `diverge_len_m`, `rise_start_m`, `rise_len_m`) |
-| `center`, `half_junction_m` | crossroad only: centre and half size of the junction box |
-| `road_plan` | handed to stage 5 unread: `centerline`, `lanes`, `one_way`, `shoulder_m`, `edge_left` / `edge_right`, barriers, elevation, ... |
+| `version` | 2 |
+| `lanes` | every lane: `{"id", "road", "index", "width_m", "line": [[x, y, z]], "from", "to", "ring", "next": [{"to", "turn", "via"}]}`. `via` is the line through the junction |
+| `axis` | the way of the ego car, the line that distances `s` and offsets `d` are measured on: `centerline`, `length_m`, `end_s`, `lanes`, `lanes_opposite`, `lane_width_m`, `one_way`, `sections` (`[{"s0", "s1", "n", "m"}]`, `n` lanes, `m` lanes missing on the left), `split` and `branch_shape` (a measured fork), `roads`, `start_s` (null: stage 4 chooses), `bent` (the ego car turns off or drives round) |
+| `junctions` | on that way: `{"id", "s0", "s1", "s", "signals", "crossing", "arms": [{"angle_deg", "in", "out"}]}`, `in` / `out` are lane ids |
+| `ego_lane`, `shoulder_m` | lane the ego car starts in; paved shoulder |
+| `road_plan` | for stage 5: centre line, shoulders, barriers, heights, junctions, `lane_lines`. Stage 4 only reads `edge_left`/`edge_right` (a crossing car starts on the road side of a wall) |
 | `notes` | optional, shown in the report |
 
-The road has to be long enough for the case (`ego_start_s` plus the drive until the event and after it), and a case with
-`needs_junction` needs a crossroad. Stage 4 does not check either.
+## `_motion.json`: `incomplete`
+
+Roads and manoeuvres are never changed to make a crash possible. When the two vehicles cannot meet on the road that was seen, or no side
+road was seen where a vehicle came from, the reason is listed in `incomplete` and shown in the report.

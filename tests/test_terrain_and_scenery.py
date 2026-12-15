@@ -57,9 +57,10 @@ class TestTerrainAndScenery(unittest.TestCase):
         # Explicit occlusion_structures: off-road corner wall is allowed, while any building encroaching the
         # crossroad carriageway (Video 3 apartment-in-road regression) is rejected both pre-spawn and via UE5 AABB.
         rp_occ = {
-            "centerline": None, "lanes": 3, "one_way": False, "shoulder_m": 3.0,
+            "centerline": [[100.0, 0.0], [100.0, 200.0]], "lane_lines": [{"width_m": 21.0, "line": [[0.0, 100.0, 0.0], [200.0, 100.0, 0.0]]}], "lanes": 3, "one_way": False, "shoulder_m": 3.0,
             "occlusion_structures": [
                 {"x": 100.0, "y": -100.0, "yaw": 0.0, "extent": [6.0, 6.0, 6.0], "kind": "wall"},      # IN junction -> rejected!
+                {"x": 60.0, "y": -108.0, "yaw": 0.0, "extent": [2.0, 2.0, 3.0], "kind": "wall"},       # ON the side road -> rejected!
                 {"x": 75.0, "y": -75.0, "yaw": 0.0, "extent": [2.0, 2.0, 3.0], "kind": "wall"},        # corner clear -> allowed
             ],
         }

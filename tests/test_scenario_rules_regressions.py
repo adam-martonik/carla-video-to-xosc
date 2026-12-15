@@ -1,6 +1,7 @@
 """Regression tests enforcing SCENARIO_RULES.md (Rules 1-4) and fixing Videos 1, 2, and 3."""
 import ast
 import math
+import json
 import os
 import sys
 import tempfile
@@ -27,7 +28,7 @@ from agents.stages.stage3_map.road_frame import RoadFrame, lane_offset
 
 def _base_spec(lanes=3, one_way=False, ego_lane="right", ego_speed=60.0, actors=(), event=None):
     spec, _ = scene_spec.normalize({
-        "road": {"type": "straight", "lanes_per_direction": lanes, "one_way": one_way},
+        "road": {"lanes_per_direction": lanes, "one_way": one_way},
         "ego": {"lane": ego_lane, "speed_kmh": ego_speed, "behavior": "cruise"},
         "actors": list(actors),
         "event": event or {"type": "none"},
@@ -179,7 +180,7 @@ class TestScenarioRulesRegressions(unittest.TestCase):
         # Video 3 regression: uncalibrated oncoming (T53) and crossing (T36) tracks must NOT survive as stopped
         # left-lane occluders, while real stopped left-lane occluder (T4) must not be duplicated into replay.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 3},
+            "road": {"features": [scene_spec.four_way(3)], "lanes_per_direction": 3},
             "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 6.0, "speed_kmh": 35.0, "behavior": "crossing"},
@@ -214,7 +215,7 @@ class TestScenarioRulesRegressions(unittest.TestCase):
         # Crossroad replay with two perpendicular cars aiming at the same junction square + a late entrant:
         # must spawn all cars at t=0.0 and resolve perpendicular intersection conflict to 0 OBB overlaps.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 2, "traffic_signals": True},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2, "traffic_signals": True},
             "ego": {"lane": "right", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [],
             "replay": [
@@ -233,13 +234,14 @@ class TestScenarioRulesRegressions(unittest.TestCase):
             plan = scene_builder.build(spec, tmp, "v3_cr")
             with open(os.path.join(tmp, "v3_cr_scene_obj.txt"), encoding="utf-8") as f:
                 objs = ast.literal_eval(f.readline())
+            with open(os.path.join(tmp, "v3_cr_map.json"), encoding="utf-8") as f:
+                road = scene_builder.MapRoad(json.load(f))
         for aid, pa in plan["agents"].items():
             self.assertEqual(pa.get("spawn_at_s", 0.0), 0.0)
             kt = pa.get("kinematic_track")
             if kt:
                 self.assertAlmostEqual(kt[0][0], 0.0, places=2)
                 self.assertGreaterEqual(kt[-1][0], plan["duration_s"])
-        road = scene_builder.Road("crossroad", 2)
         agents_xy = {
             aid: {"type": o["type"], "x": o["location"][0], "y": -o["location"][1], "heading": -o["rotation"][1]}
             for aid, o in objs.items()
@@ -679,7 +681,7 @@ class TestScenarioRulesRegressions(unittest.TestCase):
 
         # 2) apply_replay keeps T7, T3, b5 AND promotes T4 red SUV & T1 gray car without uncalibrated distance swallowing
         spec = {
-            "road": {"type": "crossroad", "lanes_per_direction": 2, "one_way": False, "traffic_signals": True},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2, "one_way": False, "traffic_signals": True},
             "ego": {"type": "car", "lane": "right", "speed_kmh": 30.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 6.0,

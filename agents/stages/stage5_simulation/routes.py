@@ -4,7 +4,7 @@ Moved verbatim from the former agents/motion_runner.py."""
 import ast
 import math
 
-from agents.stages.stage5_simulation.constants import LANE_WIDTH
+from agents.stages.stage5_simulation.road_plan import lane_width
 from agents.stages.stage5_simulation.kinematics import _fork_disp
 
 
@@ -87,7 +87,7 @@ def sanitize_straight_route(route, start_xy_carla, target_xy_carla, road_frame, 
                 if fork and sw >= float(fork.get("s_b", 1e9)) and fork.get("leave_j"):
                     div_d, _ = _fork_disp(fork, sw)
                     sign = 1.0 if fork.get("side") == "left" else -1.0
-                    br_ds = [-(j + 0.5) * LANE_WIDTH + sign * div_d for j in fork["leave_j"]]
+                    br_ds = [-(j + 0.5) * lane_width(road_plan) + sign * div_d for j in fork["leave_j"]]
                     on_branch = any(abs(dw - bd) <= 2.0 for bd in br_ds)
                 if not on_branch:
                     jumped = True

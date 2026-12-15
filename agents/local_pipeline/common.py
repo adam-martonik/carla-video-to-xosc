@@ -20,6 +20,12 @@ def _load(path):
         return json.load(f)
 
 
+def road_words(road):
+    """The road in a few words, for logs and reports."""
+    kinds = [f["kind"].replace("_", " ") for f in road.get("features") or []]
+    return "road with " + ", ".join(kinds) if kinds else "one road"
+
+
 # ----------------------------------------------------------------------------------------- phases
 def _cached(out, name, reuse):
     fn = os.path.join(out, name)

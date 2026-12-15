@@ -95,7 +95,7 @@ class TestDepthAndVO(unittest.TestCase):
         from agents import local_pipeline
         from agents.stages.stage1_perception import scene_spec
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "road": {"lanes_per_direction": 2, "one_way": False},
             "ego": {"type": "car", "behavior": "stopped", "speed_kmh": 0.0, "lane": "left"},
             "actors": [
                 {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "behavior": "turning_left", "distance_m": 6.2, "track_id": 13},

@@ -24,6 +24,8 @@ import numpy as np
 
 LANE_W_M = 3.5
 DEFAULT_HFOV_DEG = 100.0        # horizontal field of view of a typical dashcam (the focal length cannot be measured here)
+PHONE_LONG_FOV_DEG = 65.0       # a phone held upright: field of view along the long side of the picture
+UPRIGHT = 1.2                   # a picture this much higher than wide comes from one; dashcams record wide pictures
 H_RANGE = (0.9, 2.2)            # plausible camera heights in m (car .. van / truck cab)
 BEV_X = (-15.0, 15.0)           # lateral range of a top view (m, + right)
 BEV_Z = (4.0, 40.0)             # range ahead (m)
@@ -82,6 +84,13 @@ def default_focal(w, hfov_deg=DEFAULT_HFOV_DEG):
     return 0.5 * w / math.tan(math.radians(0.5 * hfov_deg))
 
 
+def typical_hfov(w, h):
+    """Horizontal field of view (deg) to assume for a picture of this shape (without black bars)."""
+    if h > UPRIGHT * w:
+        return 2.0 * math.degrees(math.atan(math.tan(math.radians(0.5 * PHONE_LONG_FOV_DEG)) * w / h))
+    return DEFAULT_HFOV_DEG
+
+
 def height_from_ratio(ratio):
     """Camera height from the lane-width ratio (lane px per px below the horizon), clamped to a plausible range."""
     if not ratio or ratio <= 0:
@@ -107,7 +116,8 @@ def to_bev(img, cam, x_range=BEV_X, z_range=BEV_Z, res=BEV_RES, interp=cv2.INTER
 
 
 def calibrate(lane_rows, frame_hw, hfov_deg=None):
-    """Camera for a video from the lane detector's windows (vp, ratio). The focal length is a typical dashcam field of view:
+    """Camera for a video from the lane detector's windows (vp, ratio). The focal length is that of a typical dashcam, or of
+    a phone when the picture is upright:
     measuring it from the ego car's motion against the overlay speed was tried (top-view phase correlation, dash corners) and
     is not reliable on these low-resolution videos. Returns (Camera, note)."""
     h, w = frame_hw
@@ -120,7 +130,7 @@ def calibrate(lane_rows, frame_hw, hfov_deg=None):
     vx = float(np.median([p[0] for p in vps])) if vps else 0.5 * w
     vy = float(np.median([p[1] for p in vps])) if vps else 0.42 * h
     H = height_from_ratio(float(np.median(use_ratios)) if use_ratios else None)
-    hfov = hfov_deg or DEFAULT_HFOV_DEG
+    hfov = hfov_deg or typical_hfov(w, h)
     f = default_focal(w, hfov)
     cam = Camera(w, h, f, vx, vy, H)
     return cam, "camera: horizon row %.0f (from %d windows), height %.2f m (lane ratio), focal %.0f px (%.0f deg field of view)" % (

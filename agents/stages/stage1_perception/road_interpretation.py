@@ -2,6 +2,7 @@
 import os
 import time
 
+from agents.stages.stage1_perception import scene_spec
 from agents.stages.stage1_perception.common import _cached, _save, log
 from agents.stages.stage1_perception.captions import speed_series
 
@@ -45,7 +46,7 @@ def sim_window(spec):
         t_ev = float(ev.get("time_s", 5.0))
         T = min(max(t_ev, 3.0), 8.0)
         return max(t_ev - T, 0.0), T
-    return 0.0, 6.0
+    return 0.0, max(float(spec.get("duration_s") or 0.0) - 5.0, 6.0)
 
 
 def vehicle_lane_evidence(video, t0, t1, samples, step=1.0, raw_tracks=None, ignore_left=False):
@@ -584,6 +585,129 @@ def lane_profile_from_map(spec, scene, video, duration, branch_probe=None, log_f
     return True
 
 
+SIDEWAYS = 0.27              # tangent of the angle (15 deg) between camera and road from which lanes far to one side are not trusted
+FRAME_LANES = "ABCDEF"       # the answers of road_probes: 1 .. 5 lanes, 6 or more
+
+
+def doubt_lane_count(spec, scene, seen, traffic=None, turns=False):
+    """Check the lane count measured on the road against what a look at whole frames says (`seen`: lanes, lane_probs). When the
+    measurement contradicts itself or was made by a camera that looks to the side, and the frames say something else, their count is
+    used. `traffic`: the cars those frames show in the lanes left and right of the ego car. `turns`: the car leaves its road
+    on the way, what was counted there belongs to other roads. Every doubt goes into road.unknown. Returns
+    whether the count of the frames was used."""
+    road, ego = spec["road"], spec["ego"]
+    if (scene.get("paint") or {}).get("split"):                  # counted on the painted lines themselves
+        return False
+    counts = [sc["n"] for sc in road.get("lane_profile") or []] or [road["lanes_per_direction"]]
+    steps = [b - a for a, b in zip(counts, counts[1:])]
+    cam = scene.get("camera") or {}
+    why = []
+    if cam.get("f") and abs(cam["vx"] - 0.5 * cam["w"]) / cam["f"] > SIDEWAYS:
+        why.append("the camera looks to the side")
+    if turns:
+        why.append("the car leaves its road on the way")
+    if steps and max(steps) >= 2 and min(steps) <= -2:
+        why.append("the count goes up and down")
+    probs = (seen or {}).get("lane_probs") or {}
+    near = lambda n: sum(float(probs.get(FRAME_LANES[q - 1], 0.0)) for q in (n - 1, n, n + 1) if 1 <= q <= 6)
+    usual = sorted(counts)[len(counts) // 2]                     # a road may well be wider for a stretch, unless the count is in doubt
+    differs = bool(probs) and near(min(max(counts) if why else usual, 6)) < 0.25
+    if not why and not differs:
+        return False
+    text = "number of lanes: %s measured" % (str(counts[0]) if len(set(counts)) == 1 else "%d to %d" % (min(counts), max(counts)))
+    if why:
+        text += ", but " + " and ".join(why)
+    n = int((seen or {}).get("lanes") or 0)
+    use = bool(why and differs and n) and float(probs.get(FRAME_LANES[min(n, 6) - 1], 0.0)) >= 0.4
+    if use:
+        road["lane_profile"], road["lanes_per_direction"] = None, n
+        tr = traffic or {}
+        left, right = int(tr.get("left_lane") or 0) > 0, int(tr.get("right_lane") or 0) > 0
+        ego["lane_index"] = n // 2 if left and right and n >= 3 else (n - 1 if ego.get("lane") == "right" else 0)
+        text += "; built with %d, as whole frames show" % n
+    elif differs:
+        text += "; whole frames show %d" % n
+    road.setdefault("unknown", []).append(text)
+    spec.setdefault("notes", []).append(text)
+    log(text)
+    return use
+
+
+RAMP_CLIMB_M = 6.0           # how far a ramp is assumed to climb when the road was measured to go uphill
+RAMP_LEN_M = 150.0
+
+
+def apply_paint(spec, scene):
+    """Lane changes of the ego car and a split of the road, as the painted lines show them (paint_map). Where they say something, they
+    replace the lane profile, which comes from counts that are blurred by exactly these two things."""
+    import numpy as np
+    paint = scene.get("paint") or {}
+    changes, split = paint.get("lane_changes") or [], paint.get("split")
+    road, ego = spec["road"], spec["ego"]
+    if not changes and not split:
+        return
+    notes = []
+    off = paint.get("offset") or {}
+    if changes:
+        ego["lane_changes"] = [{"at_m": c["s"], "lanes": c["lanes"]} for c in changes]
+        notes.append("ego car changes lanes: " + ", ".join("%d to the %s at %.0f m" % (abs(c["lanes"]), "left" if c["lanes"] > 0 else "right", c["s"]) for c in changes))
+        # the measured path contains the lane changes. The road does not: take them out, and measure the others from the road too
+        e0 = float(np.interp(0.0, off["s"], off["e"]))
+        e = lambda s: float(np.interp(s, off["s"], off["e"])) - e0
+        line = road.get("centerline")
+        if line:
+            p = np.asarray(line, float)
+            h = np.arctan2(np.gradient(p[:, 1]), np.gradient(p[:, 0]))
+            s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(p, axis=0).T))]
+            shift = np.array([e(v) for v in s])
+            p = _steady(np.c_[p[:, 0] + shift * np.sin(h), p[:, 1] - shift * np.cos(h)])
+            road["centerline"] = [[round(float(a), 3), round(float(b), 3)] for a, b in p]
+        for tr in scene.get("tracks") or []:
+            if tr.get("d"):
+                tr["d"] = [round(float(d) + e(float(s)), 2) for d, s in zip(tr["d"], tr["s"])]
+    if split and split.get("lanes_left") and split.get("lanes_right"):
+        left, right = split["lanes_left"], split["lanes_right"]
+        other = "right" if split["ego_side"] == "left" else "left"
+        n, m = (left, 0) if other == "right" else (right, left)
+        road["lane_profile"] = [{"d0": None, "d1": split["s"], "n": left + right, "m": 0},
+                                {"d0": split["s"], "d1": None, "n": n, "m": m, "branch": {"side": other, "rise_m": 0.0}}]
+        road["lanes_per_direction"] = left + right
+        moved = -sum(c["lanes"] for c in changes)                    # + = to the right
+        first = left if other == "left" else left - 1                # it ends on the lane beside the nose
+        ego["lane_index"] = min(max(first - moved, 0), left + right - 1)
+        notes.append("the road splits at %.0f m: %d lane(s) go left, %d right, the ego car goes %s" % (split["s"], left, right, split["ego_side"]))
+    for n_ in notes:
+        spec.setdefault("notes", []).append("painted lines: " + n_)
+        log("painted lines: " + n_)
+
+
+def _steady(p, sigma_m=20.0):
+    """The same line without short bends: what is left of a lane change that was taken out is no curve of the road."""
+    import numpy as np
+    ds = np.hypot(*np.diff(p, axis=0).T)
+    s = np.r_[0.0, np.cumsum(ds)]
+    h = np.unwrap(np.arctan2(np.diff(p[:, 1]), np.diff(p[:, 0])))
+    mid = 0.5 * (s[1:] + s[:-1])
+    n = int(3.0 * sigma_m)
+    grid = np.arange(-n, s[-1] + n + 1.0, 1.0)
+    k = np.exp(-0.5 * (np.arange(-n, n + 1) / sigma_m) ** 2)
+    g = np.interp(grid, mid, h)                                  # the ends go on straight
+    h = np.interp(mid, grid[n:-n], np.convolve(g, k / k.sum(), mode="valid"))
+    return p[0] + np.r_[np.zeros((1, 2)), np.cumsum(np.c_[ds * np.cos(h), ds * np.sin(h)], axis=0)]
+
+
+def climb_the_ramp(spec, scene):
+    """The way of the ego car was measured to go uphill, and it took the narrower road of a split: the ramp climbs, not the main road."""
+    road, split = spec["road"], (scene.get("paint") or {}).get("split")
+    ep, prof = road.get("elevation_profile"), road.get("lane_profile") or []
+    if not split or not ep or ep[-1][1] < 1.0 or len(prof) != 2 or not prof[1].get("branch") or 2 * prof[1]["n"] >= prof[0]["n"]:
+        return
+    s0 = split["s"]
+    prof[1]["branch"]["rise_m"] = -RAMP_CLIMB_M
+    road["elevation_profile"] = [[0.0, 0.0], [round(s0, 1), 0.0], [round(s0 + RAMP_LEN_M, 1), RAMP_CLIMB_M], [round(s0 + 2.0 * RAMP_LEN_M, 1), RAMP_CLIMB_M]]
+    spec.setdefault("notes", []).append("the ramp climbs %.0f m (assumed height): the way was measured to go uphill" % RAMP_CLIMB_M)
+
+
 def add_lane_profile(spec, video, duration, t_crash=None, samples=None, step=0.5, log_fn=log, branch_probe=None, caps=None, raw_tracks=None, ignore_left=False):
     """Lane count along the simulated stretch of road (straight roads), from the lane-line and road-surface detector
     (agents/lane_lines.py): the count is measured every `step` seconds, smoothed into sections, the side of every change is
@@ -593,7 +717,7 @@ def add_lane_profile(spec, video, duration, t_crash=None, samples=None, step=0.5
     from agents.stages.stage1_perception import lane_profile
     from agents.stages.stage1_perception import lane_lines
     road = spec["road"]
-    if road["type"] != "straight":
+    if scene_spec.at_junction(road):
         return samples
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}

@@ -18,9 +18,6 @@ class CornerCase:
     ev_actor: Optional[dict]        # the actor the event is with (None: no event)
     ev2: Optional[dict]             # second actor of a crash between two other road users
     third_party: bool               # the crash is between ev_actor and ev2, not with the ego car
-    straight_tp_cross: bool         # third party on a straight road: ev_actor crosses, ev2 drives along
-    straight_tp_ltap: bool          # ... where ev_actor is an oncoming car turning left across the path
-    crossroad_tp_straight: bool     # third party on a crossroad: ev_actor crosses, ev2 drives straight on
     agg_dt: Optional[float]         # aggressor time offset, s
     agg_long_m: Optional[float]     # aggressor longitudinal offset, m
     t_shift: float                  # event time shift, s
@@ -38,7 +35,9 @@ class BuildContext:
     actors: list = field(default_factory=list)        # actors to place (case actors + synthetic traffic)
     # the map
     road: Any = None                                  # a MapRoad (map_road.py)
-    lane_idx: Optional[int] = None                    # ego lane
+    lane_idx: Optional[int] = None                    # ego lane at the event
+    lane_start: Optional[int] = None                  # ... and at the start; measured positions count from there
+    ego_lanes: list = field(default_factory=list)     # [(s of the lane change, lane after it)]
     road_plan: dict = field(default_factory=dict)     # passed on to the simulation unread
     shoulder_m: Optional[float] = None
     # implant
@@ -47,9 +46,14 @@ class BuildContext:
     idmap: dict = field(default_factory=dict)         # spec actor id -> v<n>
     expect: Optional[dict] = None
     s_ego: Optional[float] = None
-    ego_x: Optional[float] = None
-    ego_start: Optional[tuple] = None
-    conflict: Optional[tuple] = None
+    junction: Optional[dict] = None                   # the junction of the case (map_road.MapRoad.junctions), None: none on the way
+    crosses_road: bool = False                        # two others crash and one crosses a road without a side road there ...
+    turns_across: bool = False                        # ... turning left out of the oncoming lane
+    pair: dict = field(default_factory=dict)          # spec actor id -> (agent, plan) of two others that crash, timed together
+    pair_t: Optional[float] = None
+    incomplete: list = field(default_factory=list)    # what was seen but cannot happen on this road
+    conflict_s: Optional[float] = None                # where on the axis the crossing event actor's way meets the ego car's
+    conflict_at: Optional[float] = None               # ... and how far along its own way
     plan_ego: Optional[dict] = None
     stop_behaviours: bool = False
     t_ego_conflict: Optional[float] = None
@@ -60,13 +64,10 @@ class BuildContext:
     tp_c1_delay: float = 0.0
     tp_ltap_sd: Optional[list] = None
     tp_ltap_prof: Optional[list] = None
-    cr_tp_ay: Optional[float] = None
-    cr_tp_px: Optional[float] = None
-    cr_tp_t_c2: Optional[float] = None
-    cr_tp_t_c1: Optional[float] = None
     n_cross: int = 0
     placed_bg_s: dict = field(default_factory=dict)
     placed_adj_y: dict = field(default_factory=dict)
+    placed_side: dict = field(default_factory=dict)
     dashcam_resolved: Optional[list] = None
     # background
     dur_total_s: Optional[float] = None

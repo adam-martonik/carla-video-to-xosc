@@ -9,7 +9,7 @@ from agents.stages.stage4_imprint.map_road import MapRoad
 from agents.stages.stage4_imprint.output import write_outputs
 
 SCENE_ID = "video_interpreter_0000_split"
-CASE_VERSION = 1
+CASE_VERSION = 2
 
 
 def _corner_case(case):
@@ -26,9 +26,6 @@ def _corner_case(case):
         ev_actor=by_id.get(case["event_actor_id"]),
         ev2=by_id.get(case["event_actor2_id"]),
         third_party=case["third_party"],
-        straight_tp_cross=case["straight_tp_cross"],
-        straight_tp_ltap=case["straight_tp_ltap"],
-        crossroad_tp_straight=case["crossroad_tp_straight"],
         agg_dt=case["aggressor_time_offset_s"],
         agg_long_m=case["aggressor_long_offset_m"],
         t_shift=case["time_shift_s"],
@@ -47,7 +44,9 @@ def imprint(out_dir, scene_id=SCENE_ID):
     ctx.case = _corner_case(case)
     ctx.actors = ctx.spec["actors"]
     ctx.road = MapRoad(road_map)
-    ctx.lane_idx = road_map["ego_lane"]
+    if ctx.road.start_s is not None:
+        ctx.case.s_ego0_est = ctx.road.start_s              # the map may have more road behind the ego car than the case asked for
+    ctx.lane_idx = ctx.lane_start = road_map["ego_lane"]
     ctx.shoulder_m = road_map["shoulder_m"]
     ctx.road_plan = road_map["road_plan"]
     ctx.notes = list(road_map.get("notes") or [])

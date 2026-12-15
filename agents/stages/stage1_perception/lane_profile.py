@@ -12,7 +12,7 @@ d is the distance along the road from the ego car's start position in the simula
 """
 import math
 
-MAX_LANES = 6
+MAX_LANES = 12
 COUNTS = tuple(range(1, MAX_LANES + 1))
 
 

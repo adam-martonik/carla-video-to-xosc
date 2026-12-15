@@ -4,10 +4,10 @@ Everything after this step is deterministic code (agents/scene_builder/), so a w
 pipeline: values are validated, clamped and defaulted here.
 
 {
- "road":  {"type": "straight|crossroad", "lanes_per_direction": 1-6, "traffic_signals": bool,
-           "lane_profile": null or [{"d0": m|null, "d1": m|null, "n": 1-6, "m": lanes missing on the left}]},
+ "road":  {"features": [what joins, leaves or crosses the road], "lanes_per_direction": 1-12, "traffic_signals": bool,
+           "lane_profile": null or [{"d0": m|null, "d1": m|null, "n": 1-12, "m": lanes missing on the left}]},
                                           # lane_profile: lanes along the road (agents/lane_profile.py); d from the ego start
- "ego":   {"type": "car|motorcycle|truck", "lane": "right|left", "lane_index": null or 0-5 (from the left, see lane_profile),
+ "ego":   {"type": "car|motorcycle|truck", "lane": "right|left", "lane_index": null or 0-11 (from the left, see lane_profile),
            "speed_kmh": 0-130,
            "behavior": "cruise|slow_to_stop|stopped|turn_left|turn_right"},
  "actors": [{"id": "a1", "type": "car|suv|truck|van|motorcycle|bike|pedestrian",
@@ -22,7 +22,6 @@ import copy
 
 from agents.stages.stage1_perception.vehicle_types import ACTOR_TYPES, EGO_TYPES, VEHICLE_SYNONYMS
 
-ROAD_TYPES = ("straight", "crossroad")
 RELATIONS = ("ahead", "behind", "beside", "oncoming", "cross_left", "cross_right")
 BEHAVIORS = ("stopped", "driving", "braking", "cutting_in", "turning_left", "turning_right", "crossing")
 EGO_BEHAVIORS = ("cruise", "slow_to_stop", "stopped", "turn_left", "turn_right")
@@ -34,10 +33,10 @@ TRAFFIC_LANES = ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")
 TIME_OF_DAY = ("day", "dawn", "dusk", "night")
 WEATHERS = ("clear", "cloudy", "rain", "storm", "fog")
 MAX_TRAFFIC = 12
-MAX_LANES = 6
+MAX_LANES = 12
 
 DEFAULT = {
-    "road": {"type": "straight", "lanes_per_direction": 2, "traffic_signals": False, "one_way": False,
+    "road": {"features": [], "unknown": [], "lanes_per_direction": 2, "traffic_signals": False, "one_way": False,
              "edge_right": "shoulder", "edge_left": "shoulder", "centerline": None, "curve_note": None,
              "lane_profile": None},
     "traffic": {"ego_lane_ahead": 0, "left_lane": 0, "right_lane": 0, "oncoming": 0, "rel_speed_kmh": 0.0},
@@ -47,7 +46,7 @@ DEFAULT = {
 }
 
 PROMPT_SCHEMA = """{
- "road": {"type": "straight" or "crossroad", "lanes_per_direction": 1 to 6, "traffic_signals": true or false},
+ "road": {"junction": true or false, "lanes_per_direction": 1 to 12, "traffic_signals": true or false},
  "ego": {"type": "car" or "motorcycle" or "truck", "lane": "right" or "left", "speed_kmh": number,
          "behavior": "cruise" or "slow_to_stop" or "stopped" or "turn_left" or "turn_right"},
  "actors": [ {"id": "a1", "type": "car" or "suv" or "truck" or "van" or "motorcycle" or "bike" or "pedestrian",
@@ -91,8 +90,6 @@ def _num(v, lo, hi, default):
 
 SYNONYMS = {
     **VEHICLE_SYNONYMS,
-    "t-junction": "crossroad", "t_junction": "crossroad", "intersection": "crossroad",
-    "junction": "crossroad", "t-intersection": "crossroad", "highway": "straight", "road": "straight",
     "left": "cross_left", "right": "cross_right", "front": "ahead", "opposite": "oncoming", "oncoming_traffic": "oncoming",
 }
 
@@ -233,18 +230,121 @@ def _traffic(obj):
     return t
 
 
+FEATURE_KINDS = ("junction", "roundabout", "on_ramp", "exit", "crossing_road")
+EVIDENCE = ("measured", "seen", "unknown")
+
+
+def _assumed(v, names):
+    """{"assumed": [...]} with the sizes that no one measured or saw, or {}."""
+    got = [k for k in names if isinstance(v.get("assumed"), (list, tuple)) and k in v["assumed"]]
+    return {"assumed": got} if got else {}
+
+
+def opposite_road(v):
+    """The carriageway of the oncoming traffic behind a wall or a strip of grass (road.opposite), cleaned, or None."""
+    if not isinstance(v, dict):
+        return None
+    return {"lanes": int(round(_num(v.get("lanes"), 1, MAX_LANES, 2))), "gap_m": round(_num(v.get("gap_m"), 1.0, 60.0, 7.0), 1),
+            "evidence": v.get("evidence") if v.get("evidence") in EVIDENCE else "seen", **_assumed(v, ("lanes", "gap_m"))}
+
+
+def at_junction(road):
+    """Whether the event happens at a junction or roundabout: one whose distance is left open, because the event fixes it."""
+    return any(f["kind"] in ("junction", "roundabout") and f.get("at_m") is None for f in (road or {}).get("features") or [])
+
+
+def four_way(lanes, signals=False, at_m=None, evidence="seen"):
+    return {"kind": "junction", "at_m": at_m, "through": True, "signals": bool(signals), "evidence": evidence,
+            "arms": [{"angle_deg": a, "lanes": lanes, "lanes_opposite": lanes, "evidence": evidence} for a in (90.0, -90.0)]}
+
+
+def _arms(v, lanes):
+    out = []
+    for a in v if isinstance(v, (list, tuple)) else []:
+        if not isinstance(a, dict) or a.get("angle_deg") is None:
+            continue
+        arm = {"angle_deg": round(_num(a["angle_deg"], -180.0, 180.0, 90.0), 1),
+               "lanes": int(round(_num(a.get("lanes"), 0, MAX_LANES, lanes))),
+               "lanes_opposite": int(round(_num(a.get("lanes_opposite"), 0, MAX_LANES, lanes))),
+               "evidence": a.get("evidence") if a.get("evidence") in EVIDENCE else "seen", **_assumed(a, ("angle_deg", "lanes"))}
+        if a.get("offset_m"):
+            arm["offset_m"] = round(_num(a["offset_m"], -80.0, 80.0, 0.0), 1)
+        if arm["lanes"] + arm["lanes_opposite"] > 0:
+            out.append(arm)
+    return out
+
+
+def lane_changes(v):
+    """[{"at_m", "lanes"}]: where the ego car changes lanes, by how many (+ = to the left), in driving order."""
+    out = []
+    for c in v if isinstance(v, (list, tuple)) else []:
+        if isinstance(c, dict) and c.get("at_m") is not None:
+            n = int(round(_num(c.get("lanes"), -MAX_LANES, MAX_LANES, 0)))
+            if n:
+                out.append({"at_m": round(_num(c["at_m"], -500.0, 5000.0, 0.0), 1), "lanes": n})
+    return sorted(out, key=lambda c: c["at_m"])
+
+
+def road_features(road, lanes):
+    """What joins, leaves or crosses the ego road (agents/stages/README.md: road.features), cleaned; unusable entries are dropped."""
+    v = road.get("features")
+    if not isinstance(v, (list, tuple)):
+        word = str(road.get("type", "")).lower()                # descriptions written before road.features existed
+        cross = _bool(road.get("junction", False)) or any(w in word for w in ("cross", "junction", "intersection"))
+        return [four_way(lanes, _bool(road.get("traffic_signals", False)))] if cross else []
+    out = []
+    for f in v:
+        if not isinstance(f, dict) or f.get("kind") not in FEATURE_KINDS:
+            continue
+        k = f["kind"]
+        c = {"kind": k, "at_m": None if f.get("at_m") is None else round(_num(f["at_m"], -500.0, 5000.0, 0.0), 1),
+             "evidence": f.get("evidence") if f.get("evidence") in EVIDENCE else "seen"}
+        if k in ("junction", "roundabout"):
+            c["through"], c["signals"] = _bool(f.get("through", True)), _bool(f.get("signals", False))
+            c["arms"] = _arms(f.get("arms"), lanes)
+            if not c["arms"]:
+                continue
+            if f.get("ego_exit_deg") is not None:
+                c["ego_exit_deg"] = round(_num(f["ego_exit_deg"], -180.0, 180.0, 0.0), 1)
+            if k == "roundabout":
+                c["radius_m"] = round(_num(f.get("radius_m"), 6.0, 80.0, 14.0), 1)
+                c["lanes"] = int(round(_num(f.get("lanes"), 1, 4, 1)))
+                if f.get("offset_m"):
+                    c["offset_m"] = round(_num(f["offset_m"], -80.0, 80.0, 0.0), 1)
+        elif k in ("on_ramp", "exit"):
+            c["side"] = "left" if f.get("side") == "left" else "right"
+            c["lanes"] = int(round(_num(f.get("lanes"), 1, 4, 1)))
+            c["length_m"] = round(_num(f.get("length_m"), 30.0, 500.0, 100.0), 1)
+            c["rise_m"] = round(_num(f.get("rise_m"), -20.0, 20.0, 0.0), 1)
+        else:
+            c["angle_deg"] = round(_num(f.get("angle_deg"), -180.0, 180.0, 90.0), 1)
+            c["height_m"] = round(_num(f.get("height_m"), -30.0, 30.0, 6.0), 1)
+            c["lanes"] = int(round(_num(f.get("lanes"), 0, MAX_LANES, 2)))
+            c["lanes_opposite"] = int(round(_num(f.get("lanes_opposite"), 0, MAX_LANES, 2)))
+            if c["lanes"] + c["lanes_opposite"] == 0 or abs(c["height_m"]) < 4.5:
+                continue
+            if f.get("crosses") in ("left", "right"):           # it crosses only the roads on that side of the ego road
+                c["crosses"] = f["crosses"]
+            c.update(_assumed(f, ("at_m", "angle_deg", "height_m", "lanes")))
+        out.append(c)
+    return out
+
+
 def normalize(obj):
     """Return (clean_spec, error). Never raises; only returns an error when the object is unusable."""
     if not isinstance(obj, dict):
         return None, "reply is not a JSON object"
     spec = copy.deepcopy(DEFAULT)
     road = obj.get("road") or {}
-    spec["road"]["type"] = _pick(road.get("type"), ROAD_TYPES,
-                                 "crossroad" if "junction" in str(road.get("type", "")).lower() or
-                                 "intersection" in str(road.get("type", "")).lower() else "straight")
     spec["road"]["lanes_per_direction"] = int(round(_num(road.get("lanes_per_direction"), 1, MAX_LANES, 2)))
-    spec["road"]["traffic_signals"] = bool(road.get("traffic_signals", False))
+    spec["road"]["features"] = road_features(road, spec["road"]["lanes_per_direction"])
     spec["road"]["one_way"] = _bool(road.get("one_way", False))
+    if spec["road"]["one_way"] and opposite_road(road.get("opposite")):
+        spec["road"]["opposite"] = opposite_road(road["opposite"])
+    spec["road"]["unknown"] = [str(u)[:200] for u in road.get("unknown") or []][:20]
+    if isinstance(road.get("graph"), dict) and road["graph"].get("roads"):
+        spec["road"]["graph"] = copy.deepcopy(road["graph"])        # a whole network, written by hand
+    spec["road"]["traffic_signals"] = _bool(road.get("traffic_signals", False)) or any(f.get("signals") for f in spec["road"]["features"])
     for side, bkey in (("edge_right", "barrier_right"), ("edge_left", "barrier_left")):
         e = str(road.get(side, "")).strip().lower()
         spec["road"][side] = e if e in EDGES else "shoulder"
@@ -284,6 +384,8 @@ def normalize(obj):
     spec["ego"]["behavior"] = _pick(ego.get("behavior"), EGO_BEHAVIORS, "cruise")
     spec["ego"]["color"] = color_rgb(ego.get("color"))
     spec["ego"]["speed_profile"] = _series(ego.get("speed_profile"), 0.0, 130.0)
+    if lane_changes(ego.get("lane_changes")):
+        spec["ego"]["lane_changes"] = lane_changes(ego["lane_changes"])
     actors = []
     for i, a in enumerate(obj.get("actors") or []):
         if not isinstance(a, dict) or len(actors) >= 12:
@@ -358,6 +460,8 @@ def normalize(obj):
         }
         if env.get("sun_direction"):
             spec["environment"]["sun_direction"] = str(env["sun_direction"])[:24]
+    if obj.get("duration_s") is not None:                        # how long to simulate a drive without an event
+        spec["duration_s"] = round(_num(obj.get("duration_s"), 6.0, 60.0, 11.0), 1)
     if obj.get("ego_s_start") is not None:
         spec["ego_s_start"] = round(_num(obj.get("ego_s_start"), 5.0, 200.0, 15.0), 2)
     da = obj.get("dashcam_actors")

@@ -112,7 +112,7 @@ def build_prompt2(caps, duration, t_focus=None):
         "Rules: use only the allowed words. 'actors' are the other road users that matter, at most 5, each listed once. "
         "relation beside = a vehicle driving next to the ego vehicle in the neighbouring lane; ahead/behind = in front of/behind it; "
         "cross_left/cross_right = a vehicle crossing in front of the ego vehicle at an intersection. "
-        "Use road type crossroad only if a crossing street or traffic lights are described. "
+        "road.junction is true only if a crossing or joining street is described. "
         "'ego.lane' = the lane of the ego vehicle (right = right-most lane). 'event' can be left as none." %
         (duration, "\n".join(condensed(caps, t_focus=t_focus)), PROMPT_SCHEMA))
 

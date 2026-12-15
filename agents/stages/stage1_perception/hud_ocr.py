@@ -14,6 +14,7 @@ _OCR_FAILED = False
 
 _SPEED_STRICT_RE = re.compile(r"(?:^|[^A-Za-z0-9.])([0-9OoIl|SsTtBbZz]{1,3})(\s*)(MPH|KMH|KM/H)\b", re.IGNORECASE)
 _SPEED_GLUED_GPS_RE = re.compile(r"\.\d{4,}([0-9OoIl|SsTtBbZz]{2})\s*(MPH|KMH|KM/H)\b", re.IGNORECASE)
+_SPEED_GLUED_GPS5_RE = re.compile(r"\.\d{5}([0-9OoIl|SsTtBbZz]{1,3})\s*(MPH|KMH|KM/H)\b", re.IGNORECASE)      # 5 decimals, the usual number
 _DIGIT_FIX = str.maketrans("OoIl|SsTtBbZz", "0011155778822")
 
 
@@ -79,7 +80,7 @@ def parse_hud_speed(text):
             val, unit = v, u
             break
     if val is None:
-        m2 = _SPEED_GLUED_GPS_RE.search(s)
+        m2 = _SPEED_GLUED_GPS5_RE.search(s) or _SPEED_GLUED_GPS_RE.search(s)
         if m2:
             v, u = _decode_speed_token(m2.group(1), "", m2.group(2))
             if v is not None:
@@ -167,7 +168,11 @@ def read_overlay_speeds(video, times):
             fr = _grab(t)
             if fr is None:
                 continue
-            kmh, unit = _ocr_strip(ocr, _hud_strips(fr)[strip_idx])
+            strips = _hud_strips(fr)
+            kmh, unit = _ocr_strip(ocr, strips[strip_idx])
+            for si in range(len(strips)):                   # a strip may cut off what stands in front of the speed
+                if kmh is None and si != strip_idx:
+                    kmh, unit = _ocr_strip(ocr, strips[si])
             if kmh is not None:
                 out.append({"t": t, "speed_kmh": kmh, "speed_unit": unit})
         return despike_speeds(out)

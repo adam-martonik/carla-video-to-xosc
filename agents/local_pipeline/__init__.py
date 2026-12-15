@@ -56,7 +56,7 @@ from .phase1 import (  # noqa: F401
     Phase1State, analyse_video, phase1,
 )
 from .phase2 import (  # noqa: F401
-    _load_map_with_fallback, _road_map_signature, _connect_carla, phase2, phase2_variants, report,
+    _road_map_signature, _connect_carla, phase2, phase2_variants, report,
 )
 from .cli import (  # noqa: F401
     main,

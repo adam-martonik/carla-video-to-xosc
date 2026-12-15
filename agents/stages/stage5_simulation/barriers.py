@@ -5,8 +5,9 @@ import math
 import os
 
 from agents.stages.stage5_simulation.road_frame import RoadFrame
-from agents.stages.stage5_simulation.constants import BARRIER_MESH_CANDIDATES, LANE_WIDTH
+from agents.stages.stage5_simulation.constants import BARRIER_MESH_CANDIDATES
 from agents.stages.stage5_simulation.kinematics import _fork_disp
+from agents.stages.stage5_simulation.road_plan import lane_gap, lane_width
 
 
 def barrier_offsets(road_plan, s=None):
@@ -16,6 +17,7 @@ def barrier_offsets(road_plan, s=None):
     across its driving lanes."""
     if not road_plan:
         return []
+    lw = lane_width(road_plan)
     lanes, shoulder = int(road_plan.get("lanes", 2)), float(road_plan.get("shoulder_m", 3.0))
     left_m = 0
     secs = road_plan.get("sections")
@@ -27,16 +29,16 @@ def barrier_offsets(road_plan, s=None):
     out = []
     if road_plan.get("edge_right") == "barrier":
         if fork and s is not None and s >= float(fork["s_b"]) and fork.get("side") == "right" and fork.get("leave_j"):
-            right_edge = (max(fork["leave_j"]) + 1) * LANE_WIDTH + div_d
+            right_edge = (max(fork["leave_j"]) + 1) * lw + div_d
             out.append(-(right_edge + shoulder + 0.3))
         else:
-            out.append(-(lanes * LANE_WIDTH + shoulder + 0.3))
+            out.append(-(lanes * lw + shoulder + 0.3))
     if road_plan.get("edge_left") == "barrier" and road_plan.get("one_way"):
         if fork and s is not None and s >= float(fork["s_b"]) and fork.get("side") == "left" and fork.get("leave_j"):
-            left_edge = -min(fork["leave_j"]) * LANE_WIDTH + div_d
+            left_edge = -min(fork["leave_j"]) * lw + div_d
             out.append(left_edge + shoulder + 0.3)
         else:
-            out.append(-left_m * LANE_WIDTH + shoulder + 0.3)    # with two carriageways the left side is the median: no barrier
+            out.append(-left_m * lw + shoulder + 0.3)    # with two carriageways the left side is the median: no barrier
     return out
 
 
@@ -49,11 +51,12 @@ def gore_barrier_specs(road_plan, s):
     div_d, _ = _fork_disp(fork, s)
     if div_d < 3.2:
         return None
+    lw = lane_width(road_plan)
     secs = road_plan.get("sections") or []
     sc = next((x for x in secs if s < float(x["s1"])), secs[-1]) if secs else {"m": 0, "n": int(road_plan.get("lanes", 2))}
     if fork.get("side") == "left":
-        return (-int(sc["m"]) * LANE_WIDTH + 0.7, 0.2)
-    return (-(int(sc["m"]) + int(sc["n"])) * LANE_WIDTH - 0.7, 0.2)
+        return (-int(sc["m"]) * lw + 0.7, 0.2)
+    return (-(int(sc["m"]) + int(sc["n"])) * lw - 0.7, 0.2)
 
 
 def resolve_barrier_style(road_plan, side="right"):
@@ -156,6 +159,9 @@ def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None):
         nonlocal placed, failed
         bp, _, yaw_off, z_off = bp_spec
         x, y = frame.to_xy(s_, d)
+        gap = lane_gap(road_plan, x, y, z_hint)
+        if gap is not None and gap < 1.0:             # another road joins or crosses here
+            return
         z_use = z_hint + z_off
         if cmap is not None:
             try:

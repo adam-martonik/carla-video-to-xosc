@@ -61,9 +61,8 @@ def _connect_carla():
 def simulate_scene(out, scene_id=SCENE_ID, max_iter=8, record_video=False, camera="chase", dashcam=False, dashcam_mode="colliders",
                    ego_on_collider=False, sensors=None, sensor_res=(320, 180), save_sensors=False,
                    control_mode="auto", control_actor=None, action_space="continuous", controller=None,
-                   adversarial_cutter=False, map_fallback=None):
-    """Run the scene in CARLA (its map is already loaded) until the check accepts it, export it and write <scene>_ready.json.
-    map_fallback: why the map is not the one first asked for (goes into the result)."""
+                   adversarial_cutter=False):
+    """Run the scene in CARLA (its map is already loaded) until the check accepts it, export it and write <scene>_ready.json."""
     def run_fn(load_map):                          # the map is already loaded (once, above); every run starts with a clean cleanup
         return run_motion(
             out, scene_id, load_map=False, hold_sec=2.0,
@@ -94,9 +93,13 @@ def simulate_scene(out, scene_id=SCENE_ID, max_iter=8, record_video=False, camer
             if res.get(k):
                 ready[k] = res[k]
     else:
-        ready = scenario_check.search(out, scene_id, run_fn, max_iter=max_iter, log=log)
-    if map_fallback:
-        ready["map_fallback"] = map_fallback
+        with open(os.path.join(out, scene_id + "_motion.json"), encoding="utf-8") as f:
+            incomplete = json.load(f).get("incomplete") or []
+        for why in incomplete:
+            log("incomplete: " + why)                   # other timings cannot bring the vehicles together either
+        ready = scenario_check.search(out, scene_id, run_fn, max_iter=1 if incomplete else max_iter, log=log)
+        if incomplete:
+            ready["incomplete"] = incomplete
     try:
         xsd = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))), "tests", "fixtures", "OpenSCENARIO.xsd")
         try:

@@ -73,6 +73,7 @@
    ],
    "edge_left": "shoulder",
    "edge_right": "shoulder",
+   "junctions": [],
    "lanes": 2,
    "one_way": false,
    "shoulder_m": 3.0

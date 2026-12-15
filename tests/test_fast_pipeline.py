@@ -236,7 +236,7 @@ class TestVfrAndCrashLocator(unittest.TestCase):
 
     def test_decision_mode_yellow_left_calibration_and_yolo_lane_evidence(self):
         # 1) Decision-mode soft yellow_left=0.28 with yellow_px=0.0 must NOT flip divided one-way highway to two-way
-        hw, _ = scene_spec.normalize({"road": {"type": "straight", "one_way": True, "edge_right": "barrier"}})
+        hw, _ = scene_spec.normalize({"road": {"one_way": True, "edge_right": "barrier"}})
         with mock.patch.object(llm_backend, "is_decision_mode", return_value=True):
             local_pipeline.reconcile_one_way(hw, yellow_left=0.28, tracks=[{"kind": "same"}] * 4, yellow_px=0.0)
         self.assertTrue(hw["road"]["one_way"])
@@ -405,7 +405,7 @@ class TestVideo3OcclusionRegressions(unittest.TestCase):
 
     def test_apply_crash_preserves_residual_traffic_instead_of_zeroing_left_lane(self):
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 2, "traffic_signals": True},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2, "traffic_signals": True},
             "traffic": {"ego_lane_ahead": 0, "left_lane": 4, "right_lane": 0, "oncoming": 0, "rel_speed_kmh": 0.0},
             "ego": {"type": "car", "lane": "right", "speed_kmh": 40.0, "behavior": "cruise"},
             "actors": [],
@@ -519,7 +519,7 @@ class TestQualitySpeedAndLtapFixes(unittest.TestCase):
 
         # Post-crash track starting at t=12.1 (> t_crash + 0.8) must be excluded from replay
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 3, "one_way": True},
+            "road": {"lanes_per_direction": 3, "one_way": True},
             "ego": {"lane": "right", "speed_kmh": 60.0, "behavior": "cruise"},
             "actors": [{"id": "c1", "type": "suv", "relation": "beside", "lane": "left", "behavior": "cutting_in", "speed_kmh": 40.0}],
             "event": {"type": "collision", "actor_id": "c1", "time_s": 10.4},
@@ -570,7 +570,7 @@ class TestQualitySpeedAndLtapFixes(unittest.TestCase):
         # Video 2 LTAP: c1 starts driving normally westbound in the oncoming lane (heading 180 deg)
         # and curves smoothly left across both eastbound lanes into c2's right lane.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 2, "traffic_signals": False, "one_way": False},
+            "road": {"lanes_per_direction": 2, "traffic_signals": False, "one_way": False},
             "ego": {"type": "car", "lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [
                 {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 7.0,

@@ -69,6 +69,16 @@ def _avg_choice(video, times, question, letters, think=False):
     return {k: v / used for k, v in acc.items()}
 
 
+WIDE_ROAD_Q = (CTX + "How many driving lanes does the road have in the ego vehicle's own driving direction (not counting opposite traffic)?\n"
+               "A) 6\nB) 7\nC) 8\nD) 9\nE) 10\nF) 11\nG) 12 or more")
+
+
+def wide_road_lanes(video, times):
+    """Number of lanes (6 to 12) of a road for which "6 or more" was the answer. Asked only then, so that other roads keep their answers."""
+    p = _avg_choice(video, times, WIDE_ROAD_Q, "ABCDEFG")
+    return 6 + "ABCDEFG".index(max(p, key=p.get)) if p else 6
+
+
 def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, width=640):
     """Single batched `/v1/systemone` multi-question probe over `n` pre-crash frames.
     Reads road geometry (lanes, intersection, edges, one-way, curve, highway/urban class, yellow centerline,
@@ -246,6 +256,8 @@ def road_summary_probe(video, duration, t_crash=None, t0=None, t1=None, n=6, wid
 
         lanes_p = {k: v / used for k, v in acc_lanes.items()}
         n_lanes = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6}[max(lanes_p, key=lanes_p.get)]
+        if n_lanes == 6:
+            n_lanes = wide_road_lanes(video, times)
         r_p = {k: v / used for k, v in acc_er.items()}
         l_p = {k: v / used for k, v in acc_el.items()}
         c_p = {k: v / used for k, v in acc_curv.items()}

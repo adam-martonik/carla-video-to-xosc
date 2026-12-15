@@ -95,7 +95,7 @@ class TestVehicleTypesRegistry(unittest.TestCase):
         # for the same vehicle must NOT downgrade it back to 'car'; and when tr_crash IS fine-classified ('suv'),
         # even a shifted impact adopts 'suv'.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 3, "one_way": True},
+            "road": {"lanes_per_direction": 3, "one_way": True},
             "ego": {"lane": "right", "speed_kmh": 65.0, "behavior": "cruise"},
             "actors": [{"id": "c1", "type": "suv", "relation": "beside", "lane": "left",
                         "behavior": "cutting_in", "speed_kmh": 40.0, "color": "black"}],

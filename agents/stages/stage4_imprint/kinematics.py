@@ -25,10 +25,15 @@ def _ego_travel(plan_ego, v_e):
 
 
 def _estimate_polyline_arrival_s(pts_xy, speed_profile, target_idx, v_init_ms=None):
-    """Estimate the realistic CARLA RouteFollower travel time (s) from pts_xy[0] to pts_xy[target_idx],
+    """Travel time (s) from pts_xy[0] to pts_xy[target_idx], see arrival_times."""
+    return arrival_times(pts_xy, speed_profile, target_idx, v_init_ms)[-1]
+
+
+def arrival_times(pts_xy, speed_profile, target_idx, v_init_ms=None):
+    """Estimate the realistic CARLA RouteFollower travel time (s) from pts_xy[0] to each point up to pts_xy[target_idx],
     accounting for RouteFollower's 15-waypoint curvature lookahead (A_LAT=3.0 m/s^2) and accel/decel limits."""
     if not pts_xy or target_idx <= 0:
-        return 0.0
+        return [0.0]
     n = len(pts_xy)
     tgt = min(int(target_idx), n - 1)
     A_LAT, ACC, DEC = 3.0, 3.0, 3.5
@@ -58,10 +63,11 @@ def _estimate_polyline_arrival_s(pts_xy, speed_profile, target_idx, v_init_ms=No
         return max(3.0, math.sqrt(A_LAT / worst)) if worst > 1e-3 else 1e9
 
     spd = float(v_init_ms) if v_init_ms is not None else _prof_v(0.0)
-    t_acc = 0.0
+    t_acc, times = 0.0, [0.0]
     for i in range(tgt):
         seg = math.hypot(pts_xy[i + 1][0] - pts_xy[i][0], pts_xy[i + 1][1] - pts_xy[i][1])
         if seg <= 1e-4:
+            times.append(t_acc)
             continue
         rem = seg
         while rem > 1e-4:
@@ -79,4 +85,5 @@ def _estimate_polyline_arrival_s(pts_xy, speed_profile, target_idx, v_init_ms=No
             else:
                 t_acc += dt_step
                 rem -= step_d
-    return t_acc
+        times.append(t_acc)
+    return times

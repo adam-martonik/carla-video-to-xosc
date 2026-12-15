@@ -58,8 +58,8 @@ def traffic_actors(traffic, ego_kmh, T, lane_idx, road, existing, s_ego0=S_START
     return out, notes
 
 
-def crossroad_traffic_actors(traffic, ego_kmh, lane_idx, road, existing, ego_y0):
-    """Extra non-event vehicles on a crossroad: adjacent lanes queue at the stop line; ego-lane traffic drives beyond the junction."""
+def junction_traffic_actors(traffic, ego_kmh, lane_idx, road, existing, s_ego, j):
+    """Extra non-event vehicles at a junction: adjacent lanes queue at the stop line; ego-lane traffic drives beyond the junction."""
     notes, out = [], []
     n = {k: int(max(0, traffic.get(k, 0))) for k in TRAFFIC_LANES}
     while sum(n.values()) > MAX_TRAFFIC:
@@ -67,27 +67,27 @@ def crossroad_traffic_actors(traffic, ego_kmh, lane_idx, road, existing, ego_y0)
     taken = {}
     for a in existing:
         if a["relation"] in ("ahead", "oncoming"):
-            taken.setdefault((a["relation"], a["lane"]), []).append(ego_y0 + a["distance_m"])
+            taken.setdefault((a["relation"], a["lane"]), []).append(s_ego + a["distance_m"])
 
-    def add_y(relation, lane, y0, speed_kmh, behavior, max_y):
+    def add_at(relation, lane, y0, speed_kmh, behavior, max_s):
         y = y0
         while any(abs(y - x) < 8.5 for x in taken.get((relation, lane), [])):
             y += 9.0
-        if y > max_y:
+        if y > max_s:
             return
         taken.setdefault((relation, lane), []).append(y)
         out.append({"id": "t%d" % (len(out) + 1), "type": TRAFFIC_TYPES[len(out) % len(TRAFFIC_TYPES)],
-                    "relation": relation, "lane": lane, "distance_m": round(y - ego_y0, 2),
+                    "relation": relation, "lane": lane, "distance_m": round(y - s_ego, 2),
                     "speed_kmh": speed_kmh, "behavior": behavior, "color": None})
 
-    y_stop = road.C[1] - road.half_j - 3.0
-    y_far_base = road.C[1] + road.half_j + 20.0
+    s_stop = j["s0"] - 3.0
+    s_far = j["s1"] + 20.0
     queue_types = ("suv", "car", "van", "car", "suv", "car")
     for i in range(n["ego_lane_ahead"]):
-        add_y("ahead", "same", y_far_base + 12.0 * i, max(ego_kmh, 40.0), "driving", road.C[1] + 90.0)
+        add_at("ahead", "same", s_far + 12.0 * i, max(ego_kmh, 40.0), "driving", road.end_s)
     for key, adj_lane, ok, edge_name in (
-        ("left_lane", "left", lane_idx + 1 <= road.L - 1, "left-most"),
-        ("right_lane", "right", lane_idx - 1 >= 0, "right-most"),
+        ("left_lane", "left", road.has_lane(s_ego, lane_idx + 1), "left-most"),
+        ("right_lane", "right", road.has_lane(s_ego, lane_idx - 1), "right-most"),
     ):
         if not n[key]:
             continue
@@ -95,15 +95,15 @@ def crossroad_traffic_actors(traffic, ego_kmh, lane_idx, road, existing, ego_y0)
             notes.append("traffic: the ego car is in the %s lane, no %s lane for %d vehicle(s)" % (edge_name, adj_lane, n[key]))
             continue
         for i in range(n[key]):
-            y_slot = y_stop - 7.5 * i
-            if y_slot >= ego_y0 + 3.0 and not any(abs(y_slot - x) < 7.0 for x in taken.get(("ahead", adj_lane), [])):
-                taken.setdefault(("ahead", adj_lane), []).append(y_slot)
+            s_slot = s_stop - 7.5 * i
+            if s_slot >= s_ego + 3.0 and not any(abs(s_slot - x) < 7.0 for x in taken.get(("ahead", adj_lane), [])):
+                taken.setdefault(("ahead", adj_lane), []).append(s_slot)
                 out.append({"id": "t%d" % (len(out) + 1), "type": queue_types[i % len(queue_types)],
-                            "relation": "ahead", "lane": adj_lane, "distance_m": round(y_slot - ego_y0, 2),
+                            "relation": "ahead", "lane": adj_lane, "distance_m": round(s_slot - s_ego, 2),
                             "speed_kmh": 0.0, "behavior": "stopped", "color": None})
             else:
-                add_y("ahead", adj_lane, y_far_base + 12.0 * i, max(ego_kmh, 35.0), "driving", road.C[1] + 90.0)
-    for i in range(n["oncoming"]):
-        lane = "left" if (road.L > 1 and i % 2) else "same"
-        add_y("oncoming", lane, road.C[1] + road.half_j + 8.0 + 10.0 * i, 0.0, "stopped", road.C[1] + 95.0)
+                add_at("ahead", adj_lane, s_far + 12.0 * i, max(ego_kmh, 35.0), "driving", road.end_s)
+    for i in range(0 if road.one_way else n["oncoming"]):
+        lane = "left" if (road.Lw > 1 and i % 2) else "same"
+        add_at("oncoming", lane, j["s1"] + 8.0 + 10.0 * i, 0.0, "stopped", road.end_s)
     return out, notes

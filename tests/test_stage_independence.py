@@ -83,10 +83,12 @@ class TestStagesInSequence(unittest.TestCase):
         """The imprint stage needs nothing from stage 3's code: a map described by hand (4 lanes of 3.5 m, one-way, heading
         north) takes the corner case of v1."""
         def own_map(out_dir, scene_id):
-            road = {"version": 1, "kind": "straight", "lanes": 4, "lanes_opposite": 4, "lane_width_m": 3.5, "one_way": True,
-                    "ego_lane": 1, "shoulder_m": 3.0, "centerline": [[50.0, 0.0], [50.0, 800.0]], "length_m": 800.0, "end_s": 790.0,
-                    "sections": [{"s0": 0.0, "s1": 800.0, "n": 4, "m": 0}], "split": None,
-                    "branch_shape": {"diverge_d_m": 10.0, "diverge_len_m": 100.0, "rise_start_m": 55.0, "rise_len_m": 100.0},
+            lanes = [{"id": "r_%d" % i, "road": "r", "index": i, "width_m": 3.5, "from": "a", "to": "b", "ring": False, "next": [],
+                      "line": [[50.0 + 3.5 * (3.5 - i), 0.0, 0.0], [50.0 + 3.5 * (3.5 - i), 800.0, 0.0]]} for i in range(4)]
+            road = {"version": 2, "ego_lane": 1, "shoulder_m": 3.0, "lanes": lanes, "junctions": [],
+                    "axis": {"lanes": 4, "lanes_opposite": 4, "lane_width_m": 3.5, "one_way": True, "centerline": [[50.0, 0.0], [50.0, 800.0]],
+                             "length_m": 800.0, "end_s": 790.0, "sections": [{"s0": 0.0, "s1": 800.0, "n": 4, "m": 0}], "split": None, "roads": ["r"],
+                             "start_s": 15.0, "branch_shape": {"diverge_d_m": 10.0, "diverge_len_m": 100.0, "rise_start_m": 55.0, "rise_len_m": 100.0}},
                     "road_plan": {"lanes": 4, "one_way": True, "my_own_key": 7}}
             Path(out_dir, scene_id + "_map.json").write_text(json.dumps(road), encoding="utf-8")
 
@@ -111,24 +113,16 @@ class TestStagesInSequence(unittest.TestCase):
                     imprint(tmp, "s")
                 fn.write_text(good, encoding="utf-8")
 
-    def test_rejected_curved_map_is_rebuilt_straight(self):
+    def test_a_map_that_carla_rejects_is_an_error_and_not_another_road(self):
         spec = copy.deepcopy(fixture("v1"))
         spec["road"]["centerline"] = [[0.0, 0.0], [100.0, 0.0], [200.0, 10.0], [300.0, 30.0]]
-        loaded = []
-
-        def load(client, net_xml, out_dir=None, plan_road=None):
-            loaded.append(len(plan_road["centerline"]))
-            if len(loaded) == 1:
-                raise RuntimeError("bad map")
-
         with tempfile.TemporaryDirectory() as tmp:
             scene_builder.build(spec, tmp, local_pipeline.SCENE_ID)
-            with mock.patch("agents.stages.stage5_simulation.map_builder.build_and_load_map", load):
-                reason = local_pipeline._load_map_with_fallback(None, tmp)
-            built = json.loads(Path(tmp, local_pipeline.SCENE_ID + "_spec.json").read_text(encoding="utf-8"))
-        self.assertEqual(loaded, [4, 2])
-        self.assertIn("rebuilt with a straight road", reason)
-        self.assertIn(reason, built["notes"])
+            before = Path(tmp, local_pipeline.SCENE_ID + "_spec.json").read_text(encoding="utf-8")
+            with mock.patch("agents.stages.stage5_simulation.map_builder.build_and_load_map", side_effect=RuntimeError("bad map")):
+                with self.assertRaisesRegex(RuntimeError, "bad map"):
+                    local_pipeline.phase2(tmp, client=object())
+            self.assertEqual(before, Path(tmp, local_pipeline.SCENE_ID + "_spec.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

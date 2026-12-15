@@ -14,6 +14,7 @@ import copy
 import math
 import re
 
+from agents.stages.stage2_corner_case.scene_spec import at_junction, four_way
 from agents.stages.stage2_corner_case import scene_spec
 from agents.stages.stage2_corner_case.constants import S_START, W
 
@@ -97,7 +98,7 @@ def corner_case_info(spec):
         "cut_side": cut_side,
         "subject_speed_ms": max(subj_speed_kmh / 3.6, 1.0),
         "event_time_s": t_sim,
-        "road_type": road.get("type", "straight"),
+        "at_junction": at_junction(road),
         "lanes": int(road.get("lanes_per_direction", 2) or 2),
     }
 
@@ -187,57 +188,57 @@ ROAD_PRESETS = {
     },
     "straight_2lane_twoway": {
         "label": "Straight 2-lane two-way arterial with shoulders",
-        "road_type": "straight", "lanes": 2, "one_way": False,
+        "junction": False, "lanes": 2, "one_way": False,
         "edge_right": "shoulder", "edge_left": "shoulder", "geometry": "straight",
     },
     "straight_3lane_highway": {
         "label": "Straight 3-lane one-way highway with barriers",
-        "road_type": "straight", "lanes": 3, "one_way": True,
+        "junction": False, "lanes": 3, "one_way": True,
         "edge_right": "barrier", "edge_left": "barrier", "geometry": "straight",
     },
     "wide_4lane_highway": {
         "label": "Straight 4-lane one-way motorway with barriers",
-        "road_type": "straight", "lanes": 4, "one_way": True,
+        "junction": False, "lanes": 4, "one_way": True,
         "edge_right": "barrier", "edge_left": "barrier", "geometry": "straight",
     },
     "curve_left": {
         "label": "Sweeping left-bending curved road",
-        "road_type": "straight", "lanes": 2, "one_way": False,
+        "junction": False, "lanes": 2, "one_way": False,
         "edge_right": "shoulder", "edge_left": "shoulder", "geometry": "curve_left",
     },
     "curve_right": {
         "label": "Sweeping right-bending curved road",
-        "road_type": "straight", "lanes": 2, "one_way": False,
+        "junction": False, "lanes": 2, "one_way": False,
         "edge_right": "shoulder", "edge_left": "shoulder", "geometry": "curve_right",
     },
     "s_curve": {
         "label": "Smooth S-bend highway/arterial",
-        "road_type": "straight", "lanes": 3, "one_way": True,
+        "junction": False, "lanes": 3, "one_way": True,
         "edge_right": "barrier", "edge_left": "barrier", "geometry": "s_curve",
     },
     "lane_drop": {
         "label": "Multi-lane road with tapered 3-to-2 lane drop",
-        "road_type": "straight", "lanes": 3, "one_way": True,
+        "junction": False, "lanes": 3, "one_way": True,
         "edge_right": "barrier", "edge_left": "barrier", "geometry": "lane_drop",
     },
     "highway_fork": {
         "label": "Diverging motorway fork with elevated exit ramp",
-        "road_type": "straight", "lanes": 4, "one_way": True,
+        "junction": False, "lanes": 4, "one_way": True,
         "edge_right": "barrier", "edge_left": "barrier", "geometry": "highway_fork",
     },
     "crossroad_2lane": {
         "label": "Signalized 4-way urban intersection (2 lanes/dir)",
-        "road_type": "crossroad", "lanes": 2, "one_way": False,
+        "junction": True, "lanes": 2, "one_way": False,
         "traffic_signals": True, "edge_right": "open", "edge_left": "open", "geometry": "crossroad",
     },
     "crossroad_3lane": {
         "label": "Wide signalized boulevard intersection (3 lanes/dir)",
-        "road_type": "crossroad", "lanes": 3, "one_way": False,
+        "junction": True, "lanes": 3, "one_way": False,
         "traffic_signals": True, "edge_right": "open", "edge_left": "open", "geometry": "crossroad",
     },
     "crossroad_1lane": {
         "label": "Compact unsignalized rural crossroad (1 lane/dir)",
-        "road_type": "crossroad", "lanes": 1, "one_way": False,
+        "junction": True, "lanes": 1, "one_way": False,
         "traffic_signals": False, "edge_right": "open", "edge_left": "open", "geometry": "crossroad",
     },
 }
@@ -246,9 +247,9 @@ ROAD_PRESETS = {
 def _original_road_preset_match(spec):
     """Identify which built-in road preset closely matches the original spec, so auto-selection avoids duplicates."""
     road = spec.get("road") or {}
-    rtype = road.get("type", "straight")
+    junction = at_junction(road)
     lanes = int(road.get("lanes_per_direction", 2) or 2)
-    if rtype == "crossroad":
+    if junction:
         if lanes <= 1:
             return "crossroad_1lane"
         return "crossroad_3lane" if lanes >= 3 else "crossroad_2lane"
@@ -380,7 +381,7 @@ def _reconcile_traffic_lanes(spec):
     traffic = spec.get("traffic")
     if not isinstance(traffic, dict):
         return
-    if road.get("type") == "crossroad":
+    if at_junction(road):
         road["one_way"] = False
     if road.get("one_way"):
         traffic["oncoming"] = 0
@@ -410,17 +411,17 @@ def apply_road_design(base_spec, preset_name):
     road = spec["road"]
     ego = spec["ego"]
     ev = spec["event"]
-    orig_rtype = road.get("type", "straight")
-    new_rtype = cfg["road_type"]
+    was_junction = at_junction(road)
+    to_junction = bool(cfg["junction"])
     lanes = max(int(cfg["lanes"]), info["min_lanes"])
     one_way = bool(cfg.get("one_way", False))
 
     # Corner-case physical compatibility guards
-    if info["requires_two_way"] or new_rtype == "crossroad":
+    if info["requires_two_way"] or to_junction:
         one_way = False
     edge_right = cfg.get("edge_right", "shoulder")
     edge_left = cfg.get("edge_left", "shoulder")
-    if info["has_crossing"] and new_rtype == "straight":
+    if info["has_crossing"] and not to_junction:
         # Crossing vehicles need clear shoulders/open edges, never concrete walls blocking entry
         edge_right = "shoulder"
         edge_left = "shoulder"
@@ -428,7 +429,7 @@ def apply_road_design(base_spec, preset_name):
             one_way = False
 
     # Keep lane count wide enough on curves/straight for multi-lane cut-ins when possible
-    if info["kind"] == "cut_in" and new_rtype == "straight":
+    if info["kind"] == "cut_in" and not to_junction:
         ev1 = next((a for a in spec["actors"] if a.get("id") == info["aggressor_id"]), None)
         meas = (ev1 or {}).get("measured") if isinstance((ev1 or {}).get("measured"), dict) else None
         if meas and meas.get("lane_offset"):
@@ -456,12 +457,14 @@ def apply_road_design(base_spec, preset_name):
     road_len = max(380.0, round(s_ego_est + v_ref * (T_est + 9.0) + 180.0, 1))
     d_ev_est = max(45.0, v_ref * T_est)
 
-    road["type"] = new_rtype
     road["lanes_per_direction"] = lanes
     road["one_way"] = one_way
     road["edge_right"] = edge_right
     road["edge_left"] = edge_left
-    road["traffic_signals"] = bool(cfg.get("traffic_signals", False)) if new_rtype == "crossroad" else False
+    road["traffic_signals"] = bool(cfg.get("traffic_signals", False)) if to_junction else False
+    road["features"] = [four_way(lanes, road["traffic_signals"])] if to_junction else []
+    road["unknown"] = []
+    road.pop("graph", None)
     road["centerline"] = None
     road["lane_profile"] = None
     road["curve_note"] = None
@@ -522,8 +525,8 @@ def apply_road_design(base_spec, preset_name):
         road["curve_note"] = "synthetic road variant: %s" % cfg["label"]
 
     # Adapt actors / traffic / replay cleanly across road topology changes
-    if new_rtype == "crossroad":
-        if orig_rtype != "crossroad":
+    if to_junction:
+        if not was_junction:
             spec["traffic"] = _seed_traffic_from_replay(spec, lanes, one_way=False, ego_lane=ego["lane"])
             spec["replay"] = []
         # Ensure ego approach fits inside the 100 m crossroad arm cleanly
@@ -540,7 +543,7 @@ def apply_road_design(base_spec, preset_name):
                 ev1["measured"]["t_event_s"] = round(min(float(ev1["measured"]["t_event_s"]), max_T), 2)
     else:
         # Moving from crossroad -> straight/curved: drop crossroad-only stopped cross-street queues
-        if orig_rtype == "crossroad":
+        if was_junction:
             keep_ids = {info["aggressor_id"], info["subject_id"]}
             spec["actors"] = [
                 a for a in spec.get("actors") or []
@@ -709,10 +712,10 @@ def apply_timing_variant(base_spec, preset_name):
         if info["third_party"] and ev2 is not None:
             # Keep the surviving colliding vehicle (e.g. straight-driving van c2) driving smoothly & carrying dashcam!
             spec["dashcam_actors"] = [ev2["id"]]
-            if road.get("type") == "straight" and ev2.get("relation") == "behind":
+            if not at_junction(road) and ev2.get("relation") == "behind":
                 spec["ego_s_start"] = 65.0
                 ev2["distance_m"] = min(max(float(ev2.get("distance_m", 25.0)), 18.0), 45.0)
-            elif road.get("type") == "crossroad" and ev2.get("relation") == "behind":
+            elif at_junction(road) and ev2.get("relation") == "behind":
                 ev2["distance_m"] = min(max(float(ev2.get("distance_m", 25.0)), 18.0), 45.0)
         else:
             spec["dashcam_actors"] = ["ego"]
@@ -740,7 +743,7 @@ def apply_timing_variant(base_spec, preset_name):
                     ev1["speed_kmh"] = round(max(12.0, min(55.0, float(ev1["speed_kmh"]) * speed_scale)), 1)
             else:
                 if ego.get("behavior") != "stopped" and float(ego.get("speed_kmh", 0.0)) > 1.0:
-                    max_v = 72.0 if road.get("type") == "crossroad" else 120.0
+                    max_v = 72.0 if at_junction(road) else 120.0
                     ego["speed_kmh"] = round(max(22.0, min(max_v, float(ego["speed_kmh"]) * speed_scale)), 1)
                     if isinstance(ego.get("speed_profile"), list):
                         ego["speed_profile"] = [
@@ -758,7 +761,7 @@ def apply_timing_variant(base_spec, preset_name):
         if (
             shift_s < -0.5
             and abs(speed_scale - 1.0) <= 1e-3
-            and road.get("type") == "straight"
+            and not at_junction(road)
             and info["kind"] in ("crossing", "third_party_crossing")
             and ev1 is not None
         ):
@@ -767,7 +770,7 @@ def apply_timing_variant(base_spec, preset_name):
 
         info_after = corner_case_info(spec)
         t_cur = info["event_time_s"]
-        if road.get("type") == "crossroad":
+        if at_junction(road):
             v_ref = info_after["subject_speed_ms"]
             max_arm_t = min(7.5, 86.0 / max(v_ref, 1.0))
             t_new = round(min(max(t_cur + shift_s, 2.8), max(max_arm_t, 3.0)), 2)

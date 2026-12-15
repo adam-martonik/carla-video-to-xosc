@@ -2,7 +2,7 @@
 import os
 import time
 
-from agents.local_pipeline.common import SCENE_ID, log
+from agents.local_pipeline.common import road_words, SCENE_ID, log
 from agents.stages.stage1_perception.run import Phase1State, analyse_video, perceive  # noqa: F401
 
 
@@ -26,6 +26,6 @@ def phase1(video, out, spec_path=None, fps=None, assume_crash=True, reuse=False,
     if t_stages:
         log("stage timings (s): " + ", ".join("%s=%.1f" % (k, v) for k, v in t_stages.items()))
     log("phase 1 done in %.1f s: road=%s lanes=%d, ego %s %.0f km/h, %d actors, event=%s" % (
-        time.time() - t0, spec["road"]["type"], spec["road"]["lanes_per_direction"], spec["ego"]["type"],
+        time.time() - t0, road_words(spec["road"]), spec["road"]["lanes_per_direction"], spec["ego"]["type"],
         spec["ego"]["speed_kmh"], len(spec["actors"]), spec["event"]["type"]))
     return spec, plan

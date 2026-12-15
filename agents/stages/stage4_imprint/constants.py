@@ -5,6 +5,7 @@ Constants of the imprint stage (lane width, ego start, replay spacing). The shap
 W = 3.5                 # lane width
 S_START = 15.0          # distance along a straight road where the ego car starts
 CAR_LEN = 4.8
+CHANGE_S = 3.0          # duration of a lane change
 HALF_J = None           # set per road
 TRAFFIC_TYPES = ("car", "suv", "car", "car", "van")
 TRAFFIC_LANES = ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")

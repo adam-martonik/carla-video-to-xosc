@@ -39,7 +39,7 @@ def format_variants_report(manifest):
         ) else ""
         parts = [
             "  - %s: road=%s (%dL%s), timing=%s%s, expect=%s" % (
-                item["id"], item["road_type"], item["lanes_per_direction"],
+                item["id"], "+".join(item["features"]) or "one road", item["lanes_per_direction"],
                 ", curved" if item.get("curved") else (", fork/drop" if item.get("varying") else ""),
                 item["timing"], env_txt, item["expected_outcome"],
             )
@@ -82,7 +82,7 @@ def build_variants(base_spec, out_dir, road_presets=None, timing_presets=None, c
             "timing": item["timing"],
             "weather": item["weather"],
             "environment": item["environment"],
-            "road_type": road_sp["type"],
+            "features": [f["kind"] for f in road_sp.get("features") or []],
             "lanes_per_direction": road_sp["lanes_per_direction"],
             "one_way": bool(road_sp.get("one_way")),
             "curved": bool(road_sp.get("centerline") and len(road_sp["centerline"]) > 2),

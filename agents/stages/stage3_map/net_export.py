@@ -1,5 +1,5 @@
 """
-Export: the generated road -> SUMO .net.xml via netconvert, and xodr piece list.
+Export: a single road -> SUMO .net.xml via netconvert, and xodr piece list.
 """
 import os
 import re
@@ -105,16 +105,16 @@ def xodr_pieces(road):
     return out
 
 
-def write_net(road, out_dir, scene_id, signals):
+def write_net(road, out_dir, scene_id):
     nod = os.path.join(out_dir, scene_id + ".nod.xml")
     edg = os.path.join(out_dir, scene_id + ".edg.xml")
     net = os.path.join(out_dir, scene_id + ".net.xml")
     L = road.L
     w_str = _fmt_w(road.W)
     cons = []
-    if road.kind == "straight" and split_index(road) is not None:
+    if split_index(road) is not None:
         nodes, edges, cons = _split_net(road)
-    elif road.kind == "straight":
+    else:
         # a lane count that changes along the road goes into the OpenDRIVE map afterwards (map_builder.apply_lane_sections): the
         # net has the widest number of lanes, so netconvert needs no junction where a lane ends
         pts = road.frame.pts
@@ -125,15 +125,6 @@ def write_net(road, out_dir, scene_id, signals):
         edges = ['<edge id="eastbound" from="west" to="east" numLanes="%d" speed="30.0" width="%s" spreadType="right" shape="%s"/>' % (L, w_str, shape)]
         if not road.one_way:
             edges.append('<edge id="westbound" from="east" to="west" numLanes="%d" speed="30.0" width="%s" spreadType="right" shape="%s"/>' % (road.Lw, w_str, rshape))
-    else:
-        ctype = "traffic_light" if signals and L > 1 else "priority"
-        nodes = ['<node id="center" x="0.0" y="0.0" type="%s"/>' % ctype]
-        for nid, (x, y) in {"north": (0, 100), "south": (0, -100), "east": (100, 0), "west": (-100, 0)}.items():
-            nodes.append('<node id="%s" x="%.1f" y="%.1f" type="priority"/>' % (nid, x, y))
-        edges = []
-        for nid in ("north", "south", "east", "west"):
-            edges.append('<edge id="%s_in" from="%s" to="center" numLanes="%d" speed="15.0" width="%s"/>' % (nid, nid, L, w_str))
-            edges.append('<edge id="%s_out" from="center" to="%s" numLanes="%d" speed="15.0" width="%s"/>' % (nid, nid, L, w_str))
     _write_text(nod, '<?xml version="1.0" encoding="UTF-8"?>\n<nodes>\n  ' + "\n  ".join(nodes) + "\n</nodes>\n")
     _write_text(edg, '<?xml version="1.0" encoding="UTF-8"?>\n<edges>\n  ' + "\n  ".join(edges) + "\n</edges>\n")
     cmd = [find_netconvert(), "--node-files=" + nod, "--edge-files=" + edg, "--default.spreadtype", "center",
@@ -145,9 +136,8 @@ def write_net(road, out_dir, scene_id, signals):
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not os.path.exists(net):
         raise RuntimeError("netconvert failed: " + res.stderr[-300:])
-    if road.kind == "straight":
-        with open(net, encoding="utf-8") as f:
-            m = re.search(r'netOffset="([-\d.]+),([-\d.]+)"', f.read())
-        if m and (abs(float(m.group(1))) > 1e-6 or abs(float(m.group(2))) > 1e-6):
-            road.set_offset(float(m.group(1)), float(m.group(2)))
+    with open(net, encoding="utf-8") as f:
+        m = re.search(r'netOffset="([-\d.]+),([-\d.]+)"', f.read())
+    if m and (abs(float(m.group(1))) > 1e-6 or abs(float(m.group(2))) > 1e-6):
+        road.set_offset(float(m.group(1)), float(m.group(2)))
     return net

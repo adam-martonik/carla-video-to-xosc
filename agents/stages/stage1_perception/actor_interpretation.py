@@ -3,7 +3,9 @@ import math
 import os
 import time
 
+from agents.stages.stage1_perception.scene_spec import at_junction, four_way
 from agents.stages.stage1_perception.common import _cached, _save, log
+from agents.stages.stage1_perception import paint_map, road_interpretation, road_layout
 from agents.stages.stage1_perception.captions import _positive_mentions, ego_speed_near, overlay_speeds
 from agents.stages.stage1_perception.crash_analysis import classify_scene_vehicles, infer_contact_parts
 from agents.stages.stage1_perception.road_interpretation import _travel_fns, fork_from_tracks, lane_profile_from_map, sim_window
@@ -16,15 +18,15 @@ APPROACH = {"merging_from_left": ("beside", "left", "cutting_in"), "merging_from
             "oncoming": ("oncoming", "same", "driving"), "ahead": ("ahead", "same", "braking"), "from_behind": ("behind", "same", "driving")}
 
 
-def _approach(v, road_type):
+def _approach(v, junction=False):
     a = str(v.get("approach", "")).lower().replace(" ", "_").replace("-", "_")
     if a in APPROACH:
         return APPROACH[a]
     if a in ("from_left", "left"):                 # ambiguous wording: merging on a plain road, crossing at an intersection
-        return APPROACH["merging_from_left"] if road_type == "straight" else APPROACH["crossing_from_left"]
+        return APPROACH["merging_from_left"] if not junction else APPROACH["crossing_from_left"]
     if a in ("from_right", "right"):
-        return APPROACH["merging_from_right"] if road_type == "straight" else APPROACH["crossing_from_right"]
-    return APPROACH["merging_from_left"] if road_type == "straight" else APPROACH["crossing_from_left"]
+        return APPROACH["merging_from_right"] if not junction else APPROACH["crossing_from_right"]
+    return APPROACH["merging_from_left"] if not junction else APPROACH["crossing_from_left"]
 
 
 def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
@@ -33,8 +35,8 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
 
     def mk(i, v):
         v = v if isinstance(v, dict) else {}
-        rel, lane, beh = _approach(v, spec["road"]["type"])
-        if v.get("from_oncoming") and rel == "cross_left" and spec["road"]["type"] == "straight" and not spec["road"].get("one_way"):
+        rel, lane, beh = _approach(v, at_junction(spec["road"]))
+        if v.get("from_oncoming") and rel == "cross_left" and not at_junction(spec["road"]) and not spec["road"].get("one_way"):
             beh = "turning_left"
         if v.get("speed_kmh") is not None:
             speed = float(v["speed_kmh"])
@@ -116,7 +118,7 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
         traffic = spec.get("traffic") or {}
         if sum(int(traffic.get(k, 0) or 0) for k in ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")) > 0:
             keep = []                                    # the traffic measured per lane covers the other vehicles
-    is_crossroad = (spec.get("road") or {}).get("type") == "crossroad"
+    is_crossroad = at_junction(spec.get("road"))
     placed_counts = {"ego_lane_ahead": 0, "left_lane": 0, "right_lane": 0, "oncoming": 0}
     for a in keep:
         if bg_tracked:
@@ -159,10 +161,11 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
     return reconcile_traffic(spec)
 
 
-def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_tracks=None, crops_map=None):
+def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_tracks=None, crops_map=None, t_turn=None):
     """Camera, ego travel, stitched vehicle tracks and the bird's-eye lane map of the simulated stretch (agents/camera_geom,
     vehicle_tracks, bev_lanes). Each subsystem degrades independently so a missing/offline YOLO still keeps camera
-    calibration, overlay ego speed profile, and TwinLiteNet BEV lane mapping. Returns a JSON-able dict or None."""
+    calibration, overlay ego speed profile, and TwinLiteNet BEV lane mapping. t_turn: when the ego car leaves its road, e.g. into a
+    roundabout; the lens is measured before that. Returns a JSON-able dict or None."""
     from agents.stages.stage1_perception import visual_odometry
     from agents.stages.stage1_perception import bev_lanes
     from agents.stages.stage1_perception import camera_geom
@@ -187,13 +190,13 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
         if y_b is None or h is None:
             raise RuntimeError("video could not be read for road_bottom")
         # Calibrate camera height & horizon on pre-crash windows so post-crash swerves/shoulder stops don't distort H.
-        t_pre_cap = t_v0 + T + 0.5
+        t_pre_cap = t_v0 + T + 0.5 if t_turn is None else min(t_v0 + T + 0.5, t_turn)
         pre_rows = [r for r in lane_rows if float(r.get("t", 0.0)) <= t_pre_cap]
         cam_rows = pre_rows if sum(1 for r in pre_rows if r.get("vp")) >= 3 else lane_rows
         cam, cnote = camera_geom.calibrate(cam_rows, (h, lane_lines.WIDTH))
         cam.k1 = camera_geom.estimate_radial_k1(cam_rows, (h, lane_lines.WIDTH))
         try:
-            vo = visual_odometry.estimate_ego_vo(video, t_lo, t_hi, cam_height_m=cam.H, vy_frac=cam.vy / max(float(h), 1.0))
+            vo = visual_odometry.estimate_ego_vo(video, t_lo, t_hi, fov_deg=camera_geom.typical_hfov(cam.w, cam.h), cam_height_m=cam.H, vy_frac=cam.vy / max(float(h), 1.0))
         except Exception:
             vo = None
         times = [round(t_lo + 0.5 * i, 2) for i in range(int((t_hi - t_lo) / 0.5) + 2)]
@@ -223,9 +226,9 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
             sp_t, sp_v = [t for t, _ in speeds], [v for _, v in speeds]
             # Restrict dash matching strictly to pre-crash timestamps covered by actual HUD speed readings
             # (post-crash braking with extrapolated HUD speeds inflates f by 2x).
-            dash_hi = min(t_v0 + T, sp_t[-1])
+            dash_hi = min(t_v0 + T, sp_t[-1], t_turn if t_turn is not None else sp_t[-1])
             dash_times = [t for t in times if sp_t[0] <= t <= dash_hi]
-            if len(dash_times) < 6:
+            if len(dash_times) < 6 and t_turn is None:
                 dash_times = [t for t in times if t <= sp_t[-1]]
             f_est, n_dash = camera_geom.focal_from_dashes(video, cam, dash_times, lambda t: float(np.interp(t, sp_t, sp_v)), y_b, vx_at)
             if f_est:
@@ -304,7 +307,13 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
         note += " [YOLO degraded: %s]" % yolo_err[:120]
     if bev_err:
         note += " [BEV degraded: %s]" % bev_err[:120]
-    return {"camera": cam.to_dict(), "speeds": [[round(t, 2), round(v, 2)] for t, v in speeds], "speed_source": source,
+    paint = None
+    if not stopped:
+        try:
+            paint = paint_map.read(paint_map.build(video, cam, speeds, t_lo, t_v0 + T + 1.0, t_v0, y_b, vo, vy_at=vy_at))
+        except Exception as e:
+            log_fn("painted lines could not be read: %s" % e)
+    return {"camera": cam.to_dict(), "speeds": [[round(t, 2), round(v, 2)] for t, v in speeds], "speed_source": source, "paint": paint,
             "tracks": tracks, "lane_samples": samples, "t_v0": t_v0, "t_hi": t_hi, "note": note,
             "depth_used": depth_used, "depth_grade": depth_grade, "vo": vo}
 
@@ -333,7 +342,7 @@ def measure_crossroad_scene(spec, video, duration, caps, t_crash, log_fn=log, ra
         cam, cnote = camera_geom.calibrate(lane_rows, (h, lane_lines.WIDTH))
         cam.k1 = camera_geom.estimate_radial_k1(lane_rows, (h, lane_lines.WIDTH))
         try:
-            vo = visual_odometry.estimate_ego_vo(video, t_lo, t_hi, cam_height_m=cam.H, vy_frac=cam.vy / max(float(h), 1.0))
+            vo = visual_odometry.estimate_ego_vo(video, t_lo, t_hi, fov_deg=camera_geom.typical_hfov(cam.w, cam.h), cam_height_m=cam.H, vy_frac=cam.vy / max(float(h), 1.0))
         except Exception:
             vo = None
         times = [round(t_lo + 0.5 * i, 2) for i in range(int((t_hi - t_lo) / 0.5) + 2)]
@@ -574,7 +583,7 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
     rep = []
     ego_hit_moving = (not third and t_crash is not None and ev.get("type") == "collision" and spec["ego"].get("behavior") != "stopped")
     has_collision_ev = (t_crash is not None and ev.get("type") == "collision")
-    is_crossroad = (spec.get("road") or {}).get("type") == "crossroad"
+    is_crossroad = at_junction(spec.get("road"))
     occ_skip_ids = set()
     keep_b_pre = []
     if is_crossroad:
@@ -808,10 +817,10 @@ def refine(spec, caps, events, duration, roads=None, t_crash=None, ego_motion=No
         spec["road"]["lanes_per_direction"] = roads["lanes"]
         is_cross = roads["intersection"] >= 0.55 or (
             roads["intersection"] >= 0.42 and _positive_mentions(low, ("intersection", "traffic light", "crossroad")) >= 3)
-        spec["road"]["type"] = "crossroad" if is_cross else "straight"
+        spec["road"]["features"] = [four_way(roads["lanes"], signals=True, evidence="unknown")] if is_cross else []
         spec["road"]["traffic_signals"] = bool(is_cross)
         notes.append("road from frame scores: %d lane(s) per direction (%s), intersection probability %.2f -> %s" % (
-            roads["lanes"], roads["lane_probs"], roads["intersection"], spec["road"]["type"]))
+            roads["lanes"], roads["lane_probs"], roads["intersection"], "junction" if is_cross else "no junction"))
     win_hi = float(t_crash) if t_crash is not None else float(duration)
     win_lo = max(0.0, win_hi - 4.5)
     win_dur = max(win_hi - win_lo, 1.0)
@@ -821,6 +830,11 @@ def refine(spec, caps, events, duration, roads=None, t_crash=None, ego_motion=No
         e["type"] == "brake_to_stop" and e["t"] > 0.7 * duration for e in events)
     highway = _positive_mentions(low, ("highway", "freeway")) >= max(2, len(low) // 3)
     ego = spec["ego"]
+    printed = sorted(c["speed_kmh"] for c in caps or [] if c.get("speed_kmh") is not None and win_lo <= c["t"] <= win_hi)
+    drives = len(printed) >= 3 and printed[len(printed) // 2] > 5.0           # the speed printed in the picture knows better
+    if drives and ego_motion and ego_motion.get("ego_stopped"):
+        ego_motion = {**ego_motion, "ego_stopped": False}
+        notes.append("the picture looks still, but the printed speed says %.0f km/h" % printed[len(printed) // 2])
     if ego_motion and ego_motion.get("ego_stopped"):
         ego["behavior"], ego["speed_kmh"] = "stopped", 0.0
         notes.append("ego stopped from background-stable flow (pre_edge=%.2f)" % ego_motion.get("pre_edge", 0.0))
@@ -838,7 +852,7 @@ def refine(spec, caps, events, duration, roads=None, t_crash=None, ego_motion=No
 def reconcile_traffic(spec):
     """Zero out impossible traffic bins once road one-way status and final ego lane are known."""
     road = spec.get("road") or {}
-    if road.get("type") == "crossroad":
+    if at_junction(road):
         road["one_way"] = False
     traffic = spec.get("traffic")
     if not isinstance(traffic, dict):
@@ -898,13 +912,21 @@ def _is_genuine_oncoming(tr, spec, lane_w=3.5):
     return True
 
 
-def reconcile_one_way(spec, yellow_left=0.0, tracks=None, lane_w=3.5, yellow_px=0.0):
+def reconcile_one_way(spec, yellow_left=0.0, tracks=None, lane_w=3.5, yellow_px=0.0, divided=False):
     """Reconcile straight-road one-way status bidirectionally:
     - If marked one-way despite yellow centerline evidence (VLM or HSV paint) or genuine oncoming traffic/tracks, flip to two-way.
     - If marked two-way with no yellow centerline, zero genuine oncoming traffic/tracks, and strong highway cues (barrier edge,
       diverging highway branch, or >=3 same-direction tracks), promote to one-way."""
     road = spec.get("road") or {}
-    if road.get("type") != "straight":
+    if at_junction(road):
+        return spec
+    if divided:                                              # yellow paint and oncoming cars are then on the other side of a wall
+        if not road.get("one_way"):
+            spec.setdefault("notes", []).append("one-way: a wall separates the oncoming traffic")
+        road["one_way"] = True
+        road["edge_left"] = "barrier"
+        if road.get("barrier_left") in (None, "none"):
+            road["barrier_left"] = "jersey"
         return spec
     from agents.stages.stage1_perception import llm_backend
     tr_list = tracks or []
@@ -913,7 +935,8 @@ def reconcile_one_way(spec, yellow_left=0.0, tracks=None, lane_w=3.5, yellow_px=
     # In `/v1/systemone` decision mode, uncorroborated noul baselines (~0.25-0.30) when HSV detects zero yellow paint
     # must not flip a divided one-way highway to two-way; keep strict 0.15 when HSV sees yellow or in chat logprobs mode.
     y_thresh = 0.50 if (llm_backend.is_decision_mode() and float(yellow_px or 0.0) < 0.02) else 0.15
-    has_yellow = float(yellow_left or 0.0) >= y_thresh or float(yellow_px or 0.0) >= 0.10
+    # a yellow line with a wall behind it is the left edge of a one-way carriageway, not the middle of the road
+    has_yellow = road.get("edge_left") != "barrier" and (float(yellow_left or 0.0) >= y_thresh or float(yellow_px or 0.0) >= 0.10)
     traffic = spec.get("traffic") or {}
     has_traffic_onc = int(traffic.get("oncoming", 0) or 0) > 0
     has_actor_onc = any(a.get("relation") == "oncoming" for a in spec.get("actors") or [])
@@ -957,7 +980,7 @@ def measure_crossroad_approach_traffic(spec, video, duration, t_crash, log_fn=lo
     """Count distinct queued/same-direction vehicles in adjacent lanes during the pre-crash approach to a crossroad
     using calibrated YOLO tracks (letterbox-cropped), topping up spec['traffic'] bins (accounting for already-placed
     background actors) so stopped occlusion queues blocking sightlines are faithfully populated."""
-    if (spec.get("road") or {}).get("type") != "crossroad" or t_crash is None:
+    if not at_junction(spec.get("road")) or t_crash is None:
         return spec
     try:
         import numpy as np
@@ -1163,10 +1186,11 @@ def apply_crash_answer(st):
 def measure_straight_scene(st):
     """Measured straight-road scene: actors, ego speed, lane map, one-way check and replay."""
     from agents.stages.stage1_perception import camera_geom
+    from agents.stages.stage1_perception import ego_path
     from agents.stages.stage1_perception import vehicle_classifier
     ts = time.time()
     st.scene = _cached(st.out, "scene_measure.json", st.reuse) or measure_scene(
-        st.spec, st.video, st.dur, st.caps, log_fn=log, raw_tracks=st.active_raw, crops_map=st.crops_map,
+        st.spec, st.video, st.dur, st.caps, log_fn=log, raw_tracks=st.active_raw, crops_map=st.crops_map, t_turn=ego_path.turns_at(st.path),
     )
     st.from_map = False
     if st.scene:
@@ -1180,10 +1204,13 @@ def measure_straight_scene(st):
         st.spec.setdefault("notes", []).append(st.scene["note"])
         apply_ego_speed(st.spec, st.scene)
         st.from_map = lane_profile_from_map(st.spec, st.scene, st.video, st.dur)
+        road_interpretation.apply_paint(st.spec, st.scene)
+        if road_interpretation.doubt_lane_count(st.spec, st.scene, st.roads, st.frame_traffic, ego_path.turns_at(st.path) is not None):
+            st.from_map = True                                   # the count is settled, nothing to fall back to
         lane_w_sc = next((x["lane_w"] for x in (st.scene.get("lane_samples") or []) if x.get("lane_w")), 3.5)
         if 2.9 <= float(lane_w_sc) <= 4.0 and abs(float(lane_w_sc) - 3.5) >= 0.15:
             st.spec["road"]["lane_width_m"] = round(float(lane_w_sc), 2)
-        reconcile_one_way(st.spec, yellow_left=st.yellow_left, tracks=st.scene.get("tracks"), lane_w=lane_w_sc, yellow_px=st.yellow_px)
+        reconcile_one_way(st.spec, yellow_left=st.yellow_left, tracks=st.scene.get("tracks"), lane_w=lane_w_sc, yellow_px=st.yellow_px, divided=road_layout.divided(st.layout))
         if st.scene.get("tracks"):
             st.crash_skip_ids = apply_replay(st.spec, st.scene, st.t_crash) or []
         if not st.spec["road"].get("elevation_profile") and (st.scene.get("vo") or st.scene.get("depth_grade") is not None):
@@ -1195,13 +1222,14 @@ def measure_straight_scene(st):
             )
             if ep_vo:
                 st.spec["road"]["elevation_profile"] = ep_vo
+        road_interpretation.climb_the_ramp(st.spec, st.scene)
     st.t_stages["measured_scene"] = time.time() - ts
 
 
 def reconcile_straight(st):
     """Final one-way and traffic reconciliation of a straight-road scene."""
     lane_w_sc = next((x["lane_w"] for x in ((st.scene or {}).get("lane_samples") or []) if x.get("lane_w")), 3.5)
-    reconcile_one_way(st.spec, yellow_left=st.yellow_left, tracks=(st.scene or {}).get("tracks"), lane_w=lane_w_sc, yellow_px=st.yellow_px)
+    reconcile_one_way(st.spec, yellow_left=st.yellow_left, tracks=(st.scene or {}).get("tracks"), lane_w=lane_w_sc, yellow_px=st.yellow_px, divided=road_layout.divided(st.layout))
     reconcile_traffic(st.spec)
 
 

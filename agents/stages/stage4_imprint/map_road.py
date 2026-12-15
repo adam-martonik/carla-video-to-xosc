@@ -1,37 +1,111 @@
 """
-The road a corner case is imprinted on, read from <scene>_map.json (agents/stages/README.md describes the format).
+The map a corner case is imprinted on, read from <scene>_map.json (agents/stages/README.md describes the format).
 
+The ego car's way through the map is the axis: distance s along it, offset d across it (+ = left), lane index k = 0 (right-most)
+.. L - 1. That holds for every kind of road. Everything beside that way is found through the lanes (lane_net.py).
 Frames: SUMO net frame (x east, y north). Headings: east 0, north 90, west 180, south -90.
-Straight road: road coordinates s along the centreline, lane index k = 0 (right-most) .. L - 1.
 """
+import math
+
 from agents.stages.stage4_imprint.constants import W
+from agents.stages.stage4_imprint.lane_net import LaneNet, Way
 from agents.stages.stage4_imprint.road_frame import RoadFrame, lane_offset
 
-MAP_VERSION = 1
+MAP_VERSION = 2
 
 
 class MapRoad:
     def __init__(self, road_map):
         if road_map.get("version") != MAP_VERSION:
             raise ValueError("map description version %r, expected %d" % (road_map.get("version"), MAP_VERSION))
-        self.kind = road_map["kind"]                    # "straight" or "crossroad"
-        self.L = road_map["lanes"]                      # lanes in the ego direction (widest extent)
-        self.Lw = road_map["lanes_opposite"]
-        self.W = road_map["lane_width_m"]
-        self.one_way = road_map["one_way"]
-        self.sections = self.frame = self.C = self.end_s = self.split = None
-        if self.kind == "straight":
-            self.frame = RoadFrame(road_map["centerline"])
-            self.length = road_map["length_m"]
-            self.end_s = road_map["end_s"]              # last usable s
-            self.sections = road_map["sections"]        # lane sections along s (lane profile / fork)
-            self.split = road_map["split"]              # index of the section where a branch leaves
-            shape = road_map["branch_shape"]
-            self.diverge_d_m, self.diverge_len_m = shape["diverge_d_m"], shape["diverge_len_m"]
-            self.rise_start_m, self.rise_len_m = shape["rise_start_m"], shape["rise_len_m"]
+        ax = road_map["axis"]
+        self.L = ax["lanes"]                            # lanes in the ego direction (widest extent)
+        self.Lw = ax["lanes_opposite"]
+        self.W = ax["lane_width_m"]
+        self.one_way = ax["one_way"]
+        self.frame = RoadFrame(ax["centerline"])
+        self.length = ax["length_m"]
+        self.end_s = ax["end_s"]                        # last usable s
+        self.sections = ax["sections"]                  # lane sections along s
+        self.split = ax["split"]                        # index of the section where a measured branch leaves, or None
+        self.start_s = ax["start_s"]                    # where the ego car starts; None: to be chosen from the timing
+        self.bent = bool(ax.get("bent"))                # the ego car turns off or drives round: its lane is not parallel to the axis
+        self.roads = ax["roads"]
+        shape = ax["branch_shape"]
+        self.diverge_d_m, self.diverge_len_m = shape["diverge_d_m"], shape["diverge_len_m"]
+        self.rise_start_m, self.rise_len_m = shape["rise_start_m"], shape["rise_len_m"]
+        self.walls = {side for side in ("left", "right") if (road_map.get("road_plan") or {}).get("edge_" + side) == "barrier"}
+        self.net = LaneNet(road_map["lanes"])
+        self.junctions = road_map["junctions"]
+        self.has_height = any(abs(p[2]) > 0.01 for ln in road_map["lanes"] for p in ln["line"])
+
+    def measured_frame(self):
+        """The line along which the positions of other vehicles were measured: the ego car's road, and where the ego car drives into a
+        roundabout, the road in front of it and straight on from there."""
+        before = []
+        for r in self.roads:
+            lanes = self.net.roads.get(r) or []
+            if any(ln.get("ring") for ln in lanes):
+                break
+            before = lanes
         else:
-            self.C = tuple(road_map["center"])
-            self.half_j = road_map["half_junction_m"]   # half size of the junction box
+            return self.frame
+        if not self.bent or not before:
+            return self.frame
+        f = self.frame
+        s = max(f.to_sd(*ln["line"][-1][:2])[0] for ln in before)
+        h = math.radians(f.heading(s - 1.0))
+        x, y = f.to_xy(s)
+        return RoadFrame([p for p, q in zip(f.pts, f.cum) if q < s - 0.5] + [(x, y), (x + 300.0 * math.cos(h), y + 300.0 * math.sin(h))])
+
+    # junctions on the ego car's way ------------------------------------------------------------------
+    def crossings(self):
+        """Junctions where other roads cross or join at an angle (a ramp does not count)."""
+        return [j for j in self.junctions if j["crossing"]]
+
+    def side_road(self, relation):
+        """(junction, arm) from which a vehicle can come from that side, the arm closest to a right angle first; (None, None)
+        when no such road was seen."""
+        want = 90.0 if relation == "cross_left" else -90.0
+        best = None
+        for j in self.crossings():
+            for arm in j["arms"]:
+                if arm["in"] and 20.0 < arm["angle_deg"] * (1.0 if want > 0 else -1.0) < 160.0:
+                    key = abs(arm["angle_deg"] - want)
+                    if best is None or key < best[0] - 15.0:         # of similar ones the first on the way
+                        best = (key, j, arm)
+        return (best[1], best[2]) if best else (None, None)
+
+    def lane_way(self, k):
+        """The way of a vehicle that stays in lane k of the ego road."""
+        if not self.bent:
+            f = self.frame
+            d = lane_offset(self.L, k, self.W)
+            own = [ln["id"] for r in self.roads for ln in self.net.roads.get(r, [])] if self.has_height else []
+            pts = []
+            for s in f.cum:
+                x, y = f.to_xy(s, d)
+                hit = self.net.nearest(x, y, f.heading(s), 20.0, own) if own else None
+                pts.append((x, y, self.net.z_at(hit[0], hit[1]) if hit else 0.0))
+            return Way(pts)
+        lanes = self.net
+        here = sorted(lanes.roads[self.roads[0]], key=lambda ln: ln["index"])
+        cur = here[min(max(k - (self.L - len(here)), 0), len(here) - 1)]["id"]
+        ids = [cur]
+        for r in self.roads[1:]:
+            nxt = [b for b in lanes.G.successors(ids[-1]) if lanes.lanes[b]["road"] == r]
+            if not nxt:                             # this lane does not lead there: take the neighbour that does
+                idx = lanes.lanes[ids[-1]]["index"]
+                ok = [(abs(ln["index"] - idx), ln["id"], b) for ln in lanes.roads[lanes.lanes[ids[-1]]["road"]]
+                      for b in lanes.G.successors(ln["id"]) if lanes.lanes[b]["road"] == r]
+                if not ok:
+                    break
+                _, ids[-1], b = min(ok)
+                if len(ids) > 1 and not lanes.G.has_edge(ids[-2], ids[-1]):
+                    lanes.G.add_edge(ids[-2], ids[-1], via=[], w=0.0)
+                nxt = [b]
+            ids.append(min(nxt, key=lambda b: lanes.lanes[b]["index"]))
+        return lanes.way_through(ids)
 
     @property
     def varying(self):
@@ -45,9 +119,7 @@ class MapRoad:
         return self.sections[-1]
 
     def lanes_at(self, s):
-        """Indices k of the lanes that exist at distance s (all of them on a crossroad)."""
-        if not self.sections:
-            return list(range(self.L))
+        """Indices k of the lanes that exist at distance s."""
         sc = self.section(s)
         return list(range(self.L - sc["m"] - sc["n"], self.L - sc["m"]))
 
@@ -60,8 +132,6 @@ class MapRoad:
 
     def right_edge_d(self, s):
         """Lateral offset of the right edge of the ego carriageway at s."""
-        if not self.sections:
-            return -self.L * self.W
         sc = self.section(s)
         return -(sc["m"] + sc["n"]) * self.W
 
@@ -72,13 +142,6 @@ class MapRoad:
     def off(self, k):
         """Offset of lane index k (0 = right-most lane of a direction) from the road centre line."""
         return (self.L - 0.5 - k) * self.W
-
-    # lane centre lines: returns (fixed coordinate, direction) -----------------------------------------
-    def eastbound_y(self, k):
-        return (-self.off(k)) if self.kind == "straight" else self.C[1] - self.off(k)
-
-    def westbound_y(self, k):
-        return (self.off(k)) if self.kind == "straight" else self.C[1] + self.off(k)
 
     def lane_point(self, s, k):
         """Centre of lane k (0 = right-most) of the main carriageway, at distance s along the road (straight roads)."""
@@ -92,11 +155,6 @@ class MapRoad:
         k = max(0, min(int(k), self.Lw - 1))
         return self.frame.to_xy(s, -lane_offset(self.Lw, k, self.W))
 
-    def northbound_x(self, k):
-        return self.C[0] + self.off(k)
-
-    def southbound_x(self, k):
-        return self.C[0] - self.off(k)
 
 
 def _smooth(x):

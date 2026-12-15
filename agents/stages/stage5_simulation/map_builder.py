@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 
+from agents.stages.stage5_simulation.bridges import plan_bridges
+from agents.stages.stage5_simulation.roadside import keep_roads_free
+
 
 def find_netconvert():
     exe = shutil.which("netconvert")
@@ -206,20 +209,24 @@ def shoulder_sides(plan_road):
     return tuple(side for side, key in (("right", "edge_right"), ("left", "edge_left")) if plan_road.get(key, "shoulder") != "open")
 
 
-def _shoulder_lane(lane_id, width_m):
-    lane = ET.Element("lane", {"id": str(lane_id), "type": "shoulder", "level": "true"})
+def _shoulder_lane(lane_id, width_m, kind="shoulder"):
+    lane = ET.Element("lane", {"id": str(lane_id), "type": kind, "level": "true"})
     ET.SubElement(lane, "link")
     ET.SubElement(lane, "width", {"sOffset": "0", "a": "%.2f" % width_m, "b": "0", "c": "0", "d": "0"})
-    ET.SubElement(lane, "roadMark", {"sOffset": "0", "type": "none", "weight": "standard", "color": "standard", "width": "0.13"})
+    # a driving lane without a line would shift the colours of all the lines after it in CARLA: it gets a hairline
+    mark = {"type": "solid", "width": "0.01"} if kind == "driving" else {"type": "none", "width": "0.13"}
+    ET.SubElement(lane, "roadMark", {"sOffset": "0", "type": mark["type"], "weight": "standard", "color": "standard", "width": mark["width"]})
     return lane
 
 
-def add_shoulders(xodr_path, width_m=3.0, sides=("right", "left"), one_way=None, skip_roads=(), skip_road_sides=None):
+def add_shoulders(xodr_path, width_m=3.0, sides=("right", "left"), one_way=None, skip_roads=(), skip_road_sides=None, two_way_roads=None,
+                  kind="shoulder"):
     """Add a paved shoulder as the outermost lane on the given sides, so that a pushed car stays on pavement.
     SUMO exports every carriageway as its own road with right lanes only: 'right' is the outer edge of each carriageway; 'left'
     is the outer edge only when the road is one-way (with two carriageways the left side is the median, which stays as it is).
     `skip_road_sides` ({sumo_road_id: ["left"|"right"]}) skips only the inner facing side(s) of a fork so outer shoulders stay
-    intact without overlapping at the gore. Returns the number of roads changed."""
+    intact without overlapping at the gore. `two_way_roads` (a network of roads): ids of those that have a median. `kind`: lane type of the shoulder.
+    Returns the number of roads changed."""
     if not sides:
         return 0
     tree = ET.parse(xodr_path)
@@ -242,13 +249,15 @@ def add_shoulders(xodr_path, width_m=3.0, sides=("right", "left"), one_way=None,
             if "right" in road_sides:
                 right = sec.find("right")
                 n = len(right.findall("lane"))
-                right.append(_shoulder_lane(-(n + 1), width_m))
+                right.append(_shoulder_lane(-(n + 1), width_m, kind))
                 done = True
             # one-way: a road whose lane count changes is several roads in a row, so the flag is passed in when known
             single_direction = (len(roads) == 1) if one_way is None else bool(one_way)
+            if two_way_roads is not None:
+                single_direction = sid not in two_way_roads
             if "left" in road_sides and single_direction and sec.find("left") is None:
                 left = ET.Element("left")
-                left.append(_shoulder_lane(1, width_m))
+                left.append(_shoulder_lane(1, width_m, kind))
                 sec.insert(list(sec).index(sec.find("center")), left)
                 done = True
             changed += 1 if done else 0
@@ -463,8 +472,13 @@ def build_and_load_map(client, net_xml, out_dir=None, plan_road=None):
     one_way = bool(plan_road.get("one_way")) if (plan_road or {}).get("sections") else None
     w = add_shoulders(xodr_path, float((plan_road or {}).get("shoulder_m", 3.0)), sides, one_way=one_way,
                       skip_roads=tuple((plan_road or {}).get("no_shoulder") or ()),
-                      skip_road_sides=(plan_road or {}).get("no_shoulder_sides")) if sides else 0
+                      skip_road_sides=(plan_road or {}).get("no_shoulder_sides"),
+                      two_way_roads=(plan_road or {}).get("two_way_roads"),
+                      # CARLA keeps its ground off driving lanes only: beside a bridge it would heap earth onto a plain shoulder
+                      kind="driving" if plan_bridges(plan_road) else "shoulder") if sides else 0
     elev_n = apply_elevation_profile(xodr_path, (plan_road or {}).get("elevation_profile"), plan_road=plan_road)
+    inner = [rid for rid, sd in ((plan_road or {}).get("no_shoulder_sides") or {}).items() if "right" in sd]
+    free = keep_roads_free(xodr_path, inner)
     world = load_xodr(client, xodr_path)
-    print(f"[map] loaded {world.get_map().name} from {os.path.basename(xodr_path)} ({n} signals moved off the lanes, {w} shoulder(s) added, {elev_n} elevation road(s))")
+    print(f"[map] loaded {world.get_map().name} from {os.path.basename(xodr_path)} ({n} signals moved off the lanes, {w} shoulder(s) added, {elev_n} elevation road(s), {free:.0f} m of roadside kept free)")
     return world

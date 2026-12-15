@@ -148,7 +148,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
 
     def test_scene_builder_replays_free_path_turning_and_spawns_mid_clip_entrants(self):
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "road": {"lanes_per_direction": 2, "one_way": False},
             "ego": {"lane": "right", "speed_kmh": 50.0, "behavior": "cruise"},
             "actors": [],
             "replay": [
@@ -189,7 +189,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
 
     def test_crossroad_replay_places_tracked_vehicles_with_fine_types_and_respects_crash_corridor(self):
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 2, "traffic_signals": True},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2, "traffic_signals": True},
             "ego": {"lane": "right", "speed_kmh": 36.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "van", "relation": "cross_left", "lane": "same",
@@ -246,7 +246,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         # Regression 2 (Video 3): crossroad apply_replay preserves occluder b-actors with synced fine types
         # while replaying non-occluder tracks without duplicating the occluder IDs.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 3},
+            "road": {"features": [scene_spec.four_way(3)], "lanes_per_direction": 3},
             "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 6.0, "speed_kmh": 38.0, "behavior": "crossing"},
@@ -382,7 +382,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         # Regression: 22 m/s branch vehicle must not lag 5 m off the diverging left branch into the grass gore.
         spec, _ = scene_spec.normalize({
             "road": {
-                "type": "straight", "lanes_per_direction": 4, "one_way": True,
+                "lanes_per_direction": 4, "one_way": True,
                 "lane_profile": [
                     {"d0": None, "d1": 67.0, "n": 5, "m": 0},
                     {"d0": 67.0, "d1": None, "n": 4, "m": 1, "branch": {"side": "left", "rise_m": 6.0}},
@@ -419,7 +419,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         from agents.stages.stage1_perception import vehicle_tracker
         # 1) Off-road parking lot cars (Video 2 r12/r32/r34 at d=+12..22 m) must NOT spawn in the grass
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "road": {"lanes_per_direction": 2, "one_way": False},
             "ego": {"lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [
                 {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 6.5,
@@ -488,7 +488,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         self.assertEqual(res_v2["second_vehicle"]["approach"], "right_lane_straight")
 
         spec_rep, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "road": {"lanes_per_direction": 2, "one_way": False},
             "ego": {"lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [
                 {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 6.2,
@@ -540,7 +540,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         # 1) apply_replay drops post-crash tracks across all collision scenarios, preserves real moving oncoming
         # cars (r44), and fixes far-field perspective-drift 'turning' tracks (r28) back to lane-following 'same'.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "road": {"lanes_per_direction": 2, "one_way": False},
             "ego": {"lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [
                 {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 6.5,
@@ -635,7 +635,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         # Video 3 regression: lead SUV directly ahead of ego (r2) must NOT be dropped by adjacent left-lane occluders,
         # and an off-arm track that only enters via blind post-track extrapolation after the crash must be rejected.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 2, "one_way": False},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2, "one_way": False},
             "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 32.0,
@@ -664,7 +664,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         # Regression: noisy crossroad tracks (diagonal N/S drift, post-crash U-turn on oncoming truck,
         # and waiting cross-street cars with perpendicular jitter) must stay strictly lane-aligned, never weaving.
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 3, "one_way": False},
+            "road": {"features": [scene_spec.four_way(3)], "lanes_per_direction": 3, "one_way": False},
             "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 32.0,
@@ -704,7 +704,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         self.assertEqual(len({round(row[1], 2) for row in kt1}), 1)
         # Same-lane crossroad headway: fast oncoming car behind slower car in same lane must never ghost through it
         spec_hw, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 3, "one_way": False},
+            "road": {"features": [scene_spec.four_way(3)], "lanes_per_direction": 3, "one_way": False},
             "ego": {"lane": "right", "speed_kmh": 34.0, "behavior": "cruise"},
             "actors": [
                 {"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 32.0,

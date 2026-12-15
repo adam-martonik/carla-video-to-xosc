@@ -2,8 +2,9 @@
 import os
 import time
 
-from agents.stages.stage1_perception import actor_interpretation, crash_analysis, llm_backend, road_interpretation, video_analysis
+from agents.stages.stage1_perception import actor_interpretation, crash_analysis, llm_backend, road_interpretation, road_layout, video_analysis
 from agents.stages.stage1_perception.common import SCENE_ID, _save
+from agents.stages.stage1_perception.scene_spec import at_junction
 
 
 class Phase1State:
@@ -35,6 +36,7 @@ class Phase1State:
         self.summary = self.roads = self.ego_motion = self.edges = None
         self.yellow_left = self.yellow_px = self.curve_dir_cached = None
         self.active_raw = None
+        self.layout = None
         # crash analysis
         self.tracked = None
         self.crash = self.cerr = None
@@ -42,6 +44,9 @@ class Phase1State:
         self.scene = None
         self.crash_skip_ids = []
         self.from_map = False
+        self.frame_traffic = None
+        self.path = None
+        self.in_bend = []
 
 
 def analyse_video(st):
@@ -57,6 +62,9 @@ def analyse_video(st):
     ts = time.time()
     video_analysis.probe_road(st)
     actor_interpretation.refine_from_probes(st)
+    if st.t_crash is None:
+        st.spec["duration_s"] = round(min(max(st.dur, 6.0), 60.0), 1)       # nothing to end on: the whole drive
+    road_layout.recognise(st)
     video_analysis.probe_road_details(st)
     st.t_stages["road_probes"] = time.time() - ts
 
@@ -69,14 +77,15 @@ def analyse_video(st):
     road_interpretation.estimate_environment(st)
     st.scene = None
     st.crash_skip_ids = []
-    if st.spec["road"]["type"] == "straight":
+    if not at_junction(st.spec["road"]):
         road_interpretation.fit_curve(st)
         actor_interpretation.measure_straight_scene(st)
         if not st.from_map:
             road_interpretation.fallback_lane_profile(st)
         actor_interpretation.reconcile_straight(st)
-    elif st.spec["road"]["type"] == "crossroad":
+    else:
         actor_interpretation.measure_crossroad(st)
+    road_layout.place(st)
     actor_interpretation.write_tracks_manifest(st)
 
 

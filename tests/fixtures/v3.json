@@ -1,6 +1,5 @@
 {
  "road": {
-  "type": "crossroad",
   "lanes_per_direction": 2,
   "traffic_signals": true,
   "one_way": false,
@@ -8,7 +7,30 @@
   "edge_left": "open",
   "centerline": null,
   "curve_note": null,
-  "lane_profile": null
+  "lane_profile": null,
+  "features": [
+   {
+    "kind": "junction",
+    "at_m": null,
+    "through": true,
+    "signals": true,
+    "evidence": "seen",
+    "arms": [
+     {
+      "angle_deg": 90.0,
+      "lanes": 2,
+      "lanes_opposite": 2,
+      "evidence": "seen"
+     },
+     {
+      "angle_deg": -90.0,
+      "lanes": 2,
+      "lanes_opposite": 2,
+      "evidence": "seen"
+     }
+    ]
+   }
+  ]
  },
  "traffic": {
   "ego_lane_ahead": 0,

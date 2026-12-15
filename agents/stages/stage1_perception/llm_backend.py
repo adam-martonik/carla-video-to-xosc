@@ -147,6 +147,11 @@ def has_decision_model():
     return bool(m and p)
 
 
+def has_chat_model():
+    """True when the generative chat model is on disk and may be used (LLM_LAYOUT_CHAT=0 keeps the model swap out of a run)."""
+    return os.environ.get("LLM_LAYOUT_CHAT", "1") != "0" and all(os.path.exists(os.path.join(DIR, "models", f)) for f in (MODEL, MMPROJ))
+
+
 def _up():
     try:
         return requests.get(URL + "/health", timeout=3).json().get("status") == "ok"
@@ -395,8 +400,9 @@ def decide(questions, images=None, state=None, timeout=120):
     return _decide_via_chat_fallback(questions, images=images, state=state, timeout=timeout)
 
 
-def chat(prompt, images=None, json_mode=True, max_tokens=1500, temperature=0.1, timeout=1800, think=False):
-    """One generative chat call (Qwen3.5 fallback). images: list of JPEG bytes. Returns the reply text."""
+def chat(prompt, images=None, json_mode=True, max_tokens=1500, temperature=0.1, timeout=1800, think=False, schema=None):
+    """One generative chat call (Qwen3.5 fallback). images: list of JPEG bytes; schema: JSON schema the reply must follow.
+    Returns the reply text."""
     if not ensure_server(mode="chat"):
         raise RuntimeError("the local chat model server could not be started (is A:\\llm complete?)")
     content = _build_content(prompt, images)
@@ -408,7 +414,7 @@ def chat(prompt, images=None, json_mode=True, max_tokens=1500, temperature=0.1, 
         "chat_template_kwargs": {"enable_thinking": bool(think)},
     }
     if json_mode:
-        body["response_format"] = {"type": "json_object"}
+        body["response_format"] = {"type": "json_object", **({"schema": schema} if schema else {})}
     r = requests.post(URL + "/v1/chat/completions", json=body, timeout=timeout)
     if r.status_code != 200:
         raise RuntimeError("model server error %s: %s" % (r.status_code, r.text[:300]))

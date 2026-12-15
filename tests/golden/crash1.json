@@ -12,51 +12,39 @@
     "polyline": [
      [
       72.0,
-      11.5
+      8.5
      ],
      [
       72.0,
-      9.41
+      6.38
      ],
      [
       72.0,
-      7.32
+      4.25
      ],
      [
       72.0,
-      5.23
+      2.12
      ],
      [
       72.0,
-      3.14
+      0.0
      ],
      [
       72.0,
-      1.05
+      -2.12
      ],
      [
       72.0,
-      -1.05
+      -4.25
      ],
      [
       72.0,
-      -3.14
+      -6.38
      ],
      [
       72.0,
-      -5.23
-     ],
-     [
-      72.0,
-      -7.32
-     ],
-     [
-      72.0,
-      -9.41
-     ],
-     [
-      72.0,
-      -11.5
+      -8.5
      ]
     ],
     "speed_kmh": 20.0
@@ -84,7 +72,7 @@
    ],
    "contact": "any",
    "max_dist_m": 6.0,
-   "time_s": 3.02,
+   "time_s": 2.48,
    "type": "collision",
    "window_s": 1.5
   },
@@ -106,11 +94,12 @@
    ],
    "edge_left": "shoulder",
    "edge_right": "shoulder",
+   "junctions": [],
    "lanes": 2,
    "one_way": false,
-   "shoulder_m": 6.0
+   "shoulder_m": 3.0
   },
   "source": "scene_builder"
  },
- "scene_obj": "{'v1': {'location': (65.0, 1.75, 2), 'rotation': (0, -0.0, 0), 'type': 'car'}, 'v2': {'location': (72.0, -11.5, 2), 'rotation': (0, 90.0, 0), 'type': 'car'}, 'v3': {'location': (30.12, 5.25, 2), 'rotation': (0, -0.0, 0), 'type': 'van'}}\n{}\n"
+ "scene_obj": "{'v1': {'location': (65.0, 1.75, 2), 'rotation': (0, -0.0, 0), 'type': 'car'}, 'v2': {'location': (72.0, -8.5, 2), 'rotation': (0, 90.0, 0), 'type': 'car'}, 'v3': {'location': (37.62, 5.25, 2), 'rotation': (0, -0.0, 0), 'type': 'van'}}\n{}\n"
 }

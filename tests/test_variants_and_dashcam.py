@@ -298,7 +298,7 @@ class TestRoadDesignVariations(unittest.TestCase):
             self.assertEqual(plan["expect"]["type"], "collision", preset)
             self.assertEqual(plan["expect"]["actors"], ["v1", "v2"], preset)
             if preset.startswith("crossroad"):
-                self.assertIsNone(plan["road"]["centerline"], preset)
+                self.assertTrue([j for j in plan["road"]["junctions"] if j["crossing"]], preset)
             else:
                 self.assertIsNotNone(plan["road"]["centerline"], preset)
                 self.assertIn("polyline", plan["agents"]["v2"], preset)
@@ -328,7 +328,7 @@ class TestRoadDesignVariations(unittest.TestCase):
 
     def test_oncoming_corner_case_never_becomes_one_way(self):
         spec = {
-            "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
+            "road": {"lanes_per_direction": 2, "one_way": False},
             "ego": {"type": "car", "lane": "right", "speed_kmh": 50.0, "behavior": "cruise"},
             "actors": [{"id": "c1", "type": "car", "relation": "oncoming", "lane": "same", "distance_m": 40.0, "speed_kmh": 50.0, "behavior": "driving"}],
             "event": {"type": "collision", "actor_id": "c1", "time_s": 5.0, "description": "head-on"},

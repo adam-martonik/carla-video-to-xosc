@@ -36,6 +36,11 @@ class TestCamera(unittest.TestCase):
         u, v = 300.0, 300.0
         self.assertAlmostEqual(CAM.ground_from_pixel(u, v)[0], other.ground_from_pixel(u, v)[0], places=9)
 
+    def test_an_upright_picture_comes_from_a_phone(self):
+        from agents.stages.stage1_perception.camera_geom import typical_hfov
+        self.assertEqual([typical_hfov(960, h) for h in (540, 816, 960)], [100.0] * 3)
+        self.assertAlmostEqual(typical_hfov(960, 1432), 46.2, delta=0.5)
+
     def test_height_from_the_lane_ratio_is_clamped(self):
         self.assertAlmostEqual(camera_geom.height_from_ratio(2.5), 1.4)
         self.assertEqual(camera_geom.height_from_ratio(10.0), camera_geom.H_RANGE[0])
@@ -147,7 +152,7 @@ class TestLaneMap(unittest.TestCase):
 
 
 def spec_with(actors=(), event=None, behavior="cruise", speed=50.0):
-    spec, _ = scene_spec.normalize({"road": {"type": "straight", "lanes_per_direction": 2},
+    spec, _ = scene_spec.normalize({"road": {"lanes_per_direction": 2},
                                     "ego": {"speed_kmh": speed, "behavior": behavior},
                                     "actors": list(actors), "event": event or {"type": "none"}})
     return spec
@@ -541,7 +546,7 @@ class TestSceneFixes(unittest.TestCase):
 
     def test_kinematic_track_emitted_and_corridors_protect_third_party(self):
         spec = {
-            "road": {"type": "straight", "lanes_per_direction": 2, "traffic_signals": False, "one_way": False,
+            "road": {"lanes_per_direction": 2, "traffic_signals": False, "one_way": False,
                      "centerline": [[0.0, 0.0], [500.0, 0.0]]},
             "ego": {"type": "car", "lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [

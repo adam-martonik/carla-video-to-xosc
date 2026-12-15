@@ -1,6 +1,5 @@
 {
  "road": {
-  "type": "straight",
   "lanes_per_direction": 2,
   "traffic_signals": false,
   "one_way": false,
@@ -8,7 +7,8 @@
   "edge_left": "shoulder",
   "centerline": null,
   "curve_note": null,
-  "lane_profile": null
+  "lane_profile": null,
+  "features": []
  },
  "traffic": {
   "ego_lane_ahead": 0,

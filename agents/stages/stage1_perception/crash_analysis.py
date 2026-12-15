@@ -2,6 +2,7 @@
 import os
 import time
 
+from agents.stages.stage1_perception.scene_spec import at_junction
 from agents.stages.stage1_perception.common import _save, log
 from agents.stages.stage1_perception.captions import ego_speed_near
 
@@ -299,7 +300,7 @@ def analyse_crash(st):
                 fv_merged["track_id"] = tfv["track_id"]
             if tfv.get("distance_m"):
                 fv_merged["distance_m"] = tfv["distance_m"]
-            if (not (st.spec["road"]["type"] == "straight" and st.spec["road"].get("one_way"))
+            if (not (not at_junction(st.spec["road"]) and st.spec["road"].get("one_way"))
                     and tfv.get("approach") in ("crossing_from_left", "crossing_from_right")
                     and fv_merged.get("approach") in ("merging_from_left", "merging_from_right")):
                 fv_merged["approach"] = tfv["approach"]

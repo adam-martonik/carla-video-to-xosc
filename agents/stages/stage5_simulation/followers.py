@@ -14,6 +14,8 @@ class RouteFollower:
     DEC = 3.5            # m/s^2 comfortable braking
     DEC_EMERGENCY = 6.0  # m/s^2 emergency braking (measured: brake pedal 1.0 gives about 6.3 m/s^2 in CARLA)
     A_LAT = 3.0          # m/s^2 comfortable lateral acceleration in curves
+    CHORD_M = 9.9        # m of road over which a wide curve is measured: points rounded to 1 cm look like bends from one to the next
+    TIGHT = 1.0 / 40.0   # 1/m, from here on it is a turn
     HEADWAY = 1.2        # s distance kept to an obstacle ahead when avoid=True
 
     def __init__(self, vehicle, route, speed_kmh, avoid=False, step=2.0, road_frame=None):
@@ -28,19 +30,25 @@ class RouteFollower:
             self.max_steer = math.radians(70.0)
         self.wheelbase = 2.8
 
+    @staticmethod
+    def _bend(loc, chord):
+        """Largest curvature (1/m) at the next 15 points, from headings over `chord` metres (0: from point to point)."""
+        worst = 0.0
+        for k in range(min(15, len(loc) - 2)):
+            m = next((j for j in range(k + 1, len(loc) - 1) if _dist2d(loc[k], loc[j]) >= chord), len(loc) - 2)
+            n = next((j for j in range(m + 1, len(loc)) if _dist2d(loc[m], loc[j]) >= chord), len(loc) - 1)
+            m = max(m, k + 1)
+            a, b, c = loc[k], loc[m], loc[n]
+            dh = abs((math.atan2(c.y - b.y, c.x - b.x) - math.atan2(b.y - a.y, b.x - a.x) + math.pi) % (2 * math.pi) - math.pi)
+            worst = max(worst, dh / max(0.5 * (_dist2d(a, b) + _dist2d(b, c)), 0.5))
+        return worst
+
     def curve_speed(self):
         """Speed that keeps lateral acceleration below A_LAT over the next ~30 m of the route."""
-        end = min(self.i + 15, len(self.route) - 2)
-        worst = 0.0
-        for k in range(self.i, end):
-            a = self.route[k].transform.location
-            b = self.route[k + 1].transform.location
-            c = self.route[k + 2].transform.location
-            h1 = math.atan2(b.y - a.y, b.x - a.x)
-            h2 = math.atan2(c.y - b.y, c.x - b.x)
-            dh = abs((h2 - h1 + math.pi) % (2 * math.pi) - math.pi)
-            ds = 0.5 * (math.hypot(b.x - a.x, b.y - a.y) + math.hypot(c.x - b.x, c.y - b.y))      # real point spacing
-            worst = max(worst, dh / max(ds, 0.5))
+        loc = [w.transform.location for w in self.route[self.i:self.i + 30]]
+        worst = self._bend(loc, self.CHORD_M)
+        if worst > self.TIGHT:
+            worst = self._bend(loc, 0.0)                     # stage 4 plans the arrival at a turn with this measure
         return max(3.0, math.sqrt(self.A_LAT / worst)) if worst > 1e-3 else 1e9
 
     def pursuit_point(self, loc, spd, look, t_sim):

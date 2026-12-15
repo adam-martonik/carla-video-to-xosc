@@ -20,8 +20,9 @@ class TestRoadOnFrame(unittest.TestCase):
         r = Road("straight", 2)
         self.assertEqual(r.opposite_lane_point(30.0, 0), (30.0, r.westbound_y(0)))
 
-    def test_crossroad_has_no_frame(self):
-        self.assertIsNone(Road("crossroad", 2).frame)
+    def test_a_junction_is_not_a_single_road(self):
+        with self.assertRaises(ValueError):
+            Road("crossroad", 2)
 
 
 if __name__ == "__main__":

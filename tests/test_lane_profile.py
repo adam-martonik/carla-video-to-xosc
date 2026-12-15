@@ -96,7 +96,7 @@ class TestSpec(unittest.TestCase):
 
     def test_broken_profiles_are_dropped(self):
         for bad in ([{"d0": None, "d1": 60.0, "n": 5, "m": 0}, {"d0": 50.0, "d1": None, "n": 3, "m": 0}],     # gap
-                    [{"d0": None, "d1": 60.0, "n": 9, "m": 0}, {"d0": 60.0, "d1": None, "n": 3, "m": 0}],     # 9 lanes
+                    [{"d0": None, "d1": 60.0, "n": 13, "m": 0}, {"d0": 60.0, "d1": None, "n": 3, "m": 0}],    # 13 lanes
                     [{"d0": None, "d1": 60.0, "n": 3, "m": 1}, {"d0": 60.0, "d1": None, "n": 3, "m": 1}]):    # m not anchored
             spec, _ = scene_spec.normalize({"road": {"lane_profile": bad}})
             self.assertIsNone(spec["road"]["lane_profile"])
@@ -109,7 +109,7 @@ class TestSpec(unittest.TestCase):
 
 def base_spec(profile=None, lane_index=None, actors=None, event=None):
     spec, _ = scene_spec.normalize({
-        "road": {"type": "straight", "lanes_per_direction": 3, "lane_profile": profile},
+        "road": {"lanes_per_direction": 3, "lane_profile": profile},
         "ego": {"speed_kmh": 72.0, "behavior": "cruise", "lane": "right", "lane_index": lane_index},
         "actors": actors or [], "event": event or {"type": "none"}})
     return spec
@@ -171,16 +171,14 @@ class TestBuilderProfile(unittest.TestCase):
         x, y = agents[vid]["location"][0], -agents[vid]["location"][1]
         self.assertAlmostEqual(fr.to_sd(x, y)[1], lane_offset(5, 2), delta=0.05)
 
-    def test_profile_that_removes_the_merging_cars_lane_is_dropped(self):
+    def test_profile_is_kept_when_it_ends_the_merging_cars_lane(self):
         prof = [{"d0": None, "d1": 40.0, "n": 2, "m": 0}, {"d0": 40.0, "d1": None, "n": 1, "m": 1}]    # left lane ends
         actors = [{"id": "c1", "type": "car", "relation": "beside", "lane": "left", "distance_m": 5.0, "speed_kmh": 72.0,
                    "behavior": "cutting_in"}]
         spec = base_spec(prof, actors=actors, event={"type": "collision", "actor_id": "c1", "time_s": 6.0})
         spec["road"]["lanes_per_direction"] = 2
         tmp, plan, agents, net = build(spec)
-        self.assertNotIn("sections", plan["road"])
-        self.assertTrue(any("lane profile dropped" in n for n in plan["notes"]))
-        self.assertIn("intercept", plan["agents"][plan["idmap"]["c1"]])
+        self.assertEqual([sc["n"] for sc in plan["road"]["sections"]], [2, 1])             # the road stays as measured
 
     def test_no_profile_keeps_the_old_single_edge(self):
         tmp, plan, agents, net = build(base_spec(None))
@@ -313,7 +311,7 @@ class TestPipelineProfile(unittest.TestCase):
 
     def test_crossroads_are_left_alone(self):
         spec = self.spec()
-        spec["road"]["type"] = "crossroad"
+        spec["road"]["features"] = [scene_spec.four_way(3)]
         self.assertIsNone(local_pipeline.add_lane_profile(spec, "v.mp4", 20.0, samples=None, log_fn=lambda m: None, branch_probe=NO_BRANCH))
         self.assertIsNone(spec["road"]["lane_profile"])
 

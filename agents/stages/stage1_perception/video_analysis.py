@@ -141,6 +141,7 @@ CROSS_Q = ("A frame from a dashcam video (the camera is in the ego vehicle). Is 
 def road_scores(video, duration, n=10, t0=None, t1=None, t_crash=None, log_fn=log):
     """Number of lanes and intersection yes/no from several frames (averaged probabilities)."""
     from agents.stages.stage1_perception import llm_backend
+    from agents.stages.stage1_perception import road_probes
     from agents.stages.stage1_perception import video_events
     hi = float(duration) if t1 is None else float(t1)
     if t0 is None and t_crash is not None:
@@ -169,6 +170,8 @@ def road_scores(video, duration, n=10, t0=None, t1=None, t_crash=None, log_fn=lo
         lanes = {k: v / used for k, v in lanes.items()}
         cross /= used
     n_lanes = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6}[max(lanes, key=lanes.get)]
+    if used and n_lanes == 6:
+        n_lanes = road_probes.wide_road_lanes(video, times)
     return {"lanes": n_lanes, "lane_probs": {k: round(v, 2) for k, v in lanes.items()}, "intersection": round(cross, 2)}
 
 
@@ -232,6 +235,9 @@ def start_model(st):
     return True
 
 
+NO_CRASH = 0.35              # the best moment of a video without a crash scores less (0.23); crashes score 0.5 and more
+
+
 def find_crash_moment(st):
     """Locate t_crash first (hybrid physical + coarse-to-fine decision sweep)."""
     from agents.stages.stage1_perception import road_probes
@@ -274,6 +280,11 @@ def find_crash_moment(st):
                 return score_cache[k]
             st.t_crash, sc = road_probes.refine_crash_time(cands, cached_win, span=0.8, step=0.2)
             st.how = "hybrid fine search around %s, score %.2f" % (cands, sc)
+            if st.t_crash is not None and sc < NO_CRASH:
+                log("no crash in this video: the best moment, %.1f s, scores only %.2f" % (st.t_crash, sc))
+                st.t_crash, st.assume_crash = None, False
+                st.t_stages["crash_search"] = time.time() - ts
+                return
         if st.t_crash is None:
             st.t_crash, st.how = pick_crash_time(scores, st.dur)
         st.t_stages["crash_search"] = time.time() - ts
@@ -336,6 +347,7 @@ def probe_road_details(st):
         tb = road_probes.traffic_bins(st.video, st.dur, st.t_crash, t1=t_pre)
     if tb:
         st.spec["traffic"] = tb
+        st.frame_traffic = dict(tb)                              # the spec's own counts go down as cars are placed
         st.spec.setdefault("notes", []).append("traffic measured from the frames: %s" % {k: v for k, v in tb.items() if k != "rel_speed_kmh"})
     st.edges = (st.summary or {}).get("edges") or road_probes.road_edges(st.video, st.dur, t1=st.t_active)
     if st.edges:

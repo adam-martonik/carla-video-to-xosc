@@ -5,7 +5,7 @@ import math
 
 from agents.stages.stage4_imprint.vehicle_types import VEHICLE_HALF_LEN
 from agents.stages.stage4_imprint.constants import VEHICLE_HALF_WID, W
-from agents.stages.stage4_imprint.kinematics import _interp
+from agents.stages.stage4_imprint.kinematics import _interp, arrival_times
 from agents.stages.stage4_imprint.map_road import _smooth, lane_centres
 
 
@@ -36,10 +36,13 @@ def obb_overlap_2d(pose_a, pose_b, margin_long=0.45, margin_lat=0.25):
     return True
 
 
-def _branch_z_at(road, x, y):
-    """Return approximate elevation (m) on a climbing diverging branch, else 0.0."""
-    if road is None or road.kind != "straight" or road.frame is None:
+def _height_at(road, x, y, heading=None):
+    """Height (m) of the road at x, y: from the lanes when they have one, or on a climbing branch; else 0."""
+    if road is None:
         return 0.0
+    if getattr(road, "has_height", False):
+        hit = road.net.nearest(x, y, heading, 6.0) or road.net.nearest(x, y, None, 12.0)
+        return road.net.z_at(hit[0], hit[1]) if hit else 0.0
     bi = road.split
     if bi is None:
         return 0.0
@@ -79,7 +82,7 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
             return max(0.0, _interp(t_eff, pts_t, pts_v))
         return max(0.0, float(p_spec.get("speed_kmh", 0.0)) / 3.6)
 
-    def _travel_dist(p_spec, t_val, stop_override=None):
+    def _driven_time(p_spec, t_val, stop_override=None):
         trig = p_spec.get("start") or {}
         t_delay = float(trig.get("t", 0.0)) if trig.get("type") == "time" else 0.0
         stop_at = p_spec.get("stop_at_s")
@@ -88,6 +91,10 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
         t_eff = max(0.0, t_val - t_delay)
         if stop_at is not None:
             t_eff = min(t_eff, max(0.0, float(stop_at) - t_delay))
+        return t_eff, t_delay
+
+    def _travel_dist(p_spec, t_val, stop_override=None):
+        t_eff, t_delay = _driven_time(p_spec, t_val, stop_override)
         if t_eff <= 0.0:
             return 0.0
         if p_spec.get("speed_profile"):
@@ -96,13 +103,28 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
             return sum(_speed_at(p_spec, t_delay + (k + 0.5) * dt_sub) * dt_sub for k in range(n_sub))
         return _speed_at(p_spec, t_val) * t_eff
 
+    def _travel_fn(p_spec, pts, stop_override=None):
+        """Distance driven along pts at a time: the simulated driver slows down for tight bends."""
+        prof = p_spec.get("speed_profile")
+        times = arrival_times(pts, prof, len(pts) - 1, None if prof else max(_speed_at(p_spec, 0.0), 0.1))
+        cum = [0.0]
+        for q, r in zip(pts, pts[1:]):
+            cum.append(cum[-1] + math.hypot(r[0] - q[0], r[1] - q[1]))
+        return lambda t_: _interp(_driven_time(p_spec, t_, stop_override)[0], times, cum)
+
+    def _axis_travel(p_spec, s0, stop_override=None):
+        if not getattr(road, "bent", False) or p_spec.get("mode") != "drive":
+            return lambda t_: _travel_dist(p_spec, t_, stop_override=stop_override)
+        n_ax = max(int(road.length - s0), 2)
+        return _travel_fn(p_spec, [road.frame.to_xy(s0 + (road.length - s0) * i / n_ax) for i in range(n_ax + 1)], stop_override)
+
     ego_id = "v1"
     ego_s_fn = None
     ego_stop_ov = t_crash_stop if ego_id in crash_pair else None
-    if ego_id in agents and ego_id in plan_agents and road is not None and road.kind == "straight" and road.frame is not None:
+    if ego_id in agents and ego_id in plan_agents and road is not None:
         s_e0 = road.frame.to_sd(agents[ego_id]["x"], agents[ego_id]["y"])[0]
         pe = plan_agents[ego_id] or {}
-        ego_s_fn = (lambda t_: s_e0 + _travel_dist(pe, t_, stop_override=ego_stop_ov)) if pe.get("mode") == "drive" else (lambda t_: s_e0)
+        ego_s_fn = (lambda t_, f_=_axis_travel(pe, s_e0, ego_stop_ov): s_e0 + f_(t_)) if pe.get("mode") == "drive" else (lambda t_: s_e0)
 
     out = {}
     for aid, a in agents.items():
@@ -136,11 +158,11 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
                     y = float(kt[lo][2]) + f * (float(kt[hi][2]) - float(kt[lo][2]))
                     dh = _wrap(float(kt[hi][3]) - float(kt[lo][3]))
                     h = _wrap(float(kt[lo][3]) + f * dh)
-                poses.append((x, y, h, hl, hw, _branch_z_at(road, x, y)))
+                poses.append((x, y, h, hl, hw, _height_at(road, x, y, h)))
         elif p.get("mode") == "static":
-            z0 = _branch_z_at(road, x0, y0)
+            z0 = _height_at(road, x0, y0, h0)
             poses = [(x0, y0, h0, hl, hw, z0)] * len(t_grid)
-        elif p.get("intercept") and road is not None and road.kind == "straight" and road.frame is not None and ego_s_fn is not None:
+        elif p.get("intercept") and road is not None and ego_s_fn is not None:
             ic = p["intercept"]
             s_ic0 = road.frame.to_sd(x0, y0)[0]
             t_ev = float(ic.get("t_event_s", 5.0))
@@ -157,15 +179,16 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
                 dg = d_src + (d_dst - d_src) * f_lc
                 x, y = road.frame.to_xy(sg, dg)
                 h = road.lane_heading(sg)
-                poses.append((x, y, h, hl, hw, _branch_z_at(road, x, y)))
+                poses.append((x, y, h, hl, hw, _height_at(road, x, y, h)))
         elif p.get("polyline") and len(p["polyline"]) >= 2:
             poly = [(float(pt[0]), float(pt[1])) for pt in p["polyline"]]
             cum = [0.0]
             for pa_, pb_ in zip(poly, poly[1:]):
                 cum.append(cum[-1] + math.hypot(pb_[0] - pa_[0], pb_[1] - pa_[1]))
             total_l = cum[-1]
+            driven = _travel_fn(p, poly, stop_ov)
             for tg in t_grid:
-                dist = min(_travel_dist(p, tg, stop_override=stop_ov), total_l)
+                dist = min(driven(tg), total_l)
                 lo, hi = 0, len(cum) - 1
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
@@ -179,20 +202,26 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
                 y = poly[lo][1] + f * (poly[hi][1] - poly[lo][1])
                 dx_, dy_ = poly[hi][0] - poly[lo][0], poly[hi][1] - poly[lo][1]
                 h = math.degrees(math.atan2(dy_, dx_)) if math.hypot(dx_, dy_) > 1e-3 else h0
-                poses.append((x, y, h, hl, hw, _branch_z_at(road, x, y)))
+                poses.append((x, y, h, hl, hw, _height_at(road, x, y, h)))
         elif p.get("mode") in ("drive", "walk") and p.get("path"):
             dest = (float(p["path"][-1][0]), float(p["path"][-1][1]))
-            if road is not None and road.kind == "straight" and road.frame is not None and p.get("mode") == "drive":
+            # along the ego car's way, or on another road
+            along_axis = road is not None and not 45.0 < abs(_wrap(h0 - road.lane_heading(road.frame.to_sd(x0, y0)[0]))) < 135.0
+            if along_axis and getattr(road, "bent", False):         # it may go straight on where the ego car's way turns off
+                q = road.frame.to_xy(road.frame.to_sd(*dest)[0], road.frame.to_sd(x0, y0)[1])
+                along_axis = math.hypot(q[0] - dest[0], q[1] - dest[1]) < 8.0
+            if p.get("mode") == "drive" and along_axis:
                 s0_a, d0_a = road.frame.to_sd(x0, y0)
                 s_dest, _ = road.frame.to_sd(dest[0], dest[1])
                 dir_a = 1.0 if s_dest >= s0_a else -1.0
                 max_trav = abs(s_dest - s0_a)
+                driven = _axis_travel(p, s0_a, stop_ov) if dir_a > 0 else (lambda t_: _travel_dist(p, t_, stop_override=stop_ov))
                 for tg in t_grid:
-                    trav = min(_travel_dist(p, tg, stop_override=stop_ov), max_trav)
+                    trav = min(driven(tg), max_trav)
                     sg = max(1.0, min(road.length - 1.0, s0_a + dir_a * trav))
                     x, y = road.frame.to_xy(sg, d0_a)
                     h = road.lane_heading(sg) + (180.0 if dir_a < 0 else 0.0)
-                    poses.append((x, y, h, hl, hw, _branch_z_at(road, x, y)))
+                    poses.append((x, y, h, hl, hw, _height_at(road, x, y, h)))
             else:
                 dx_, dy_ = dest[0] - x0, dest[1] - y0
                 dist_tot = math.hypot(dx_, dy_)
@@ -206,9 +235,24 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
                     x, y = x0 + ux * trav, y0 + uy * trav
                     poses.append((x, y, h_use, hl, hw, 0.0))
         else:
-            poses = [(x0, y0, h0, hl, hw, _branch_z_at(road, x0, y0))] * len(t_grid)
+            poses = [(x0, y0, h0, hl, hw, _height_at(road, x0, y0, h0))] * len(t_grid)
         out[aid] = poses
     return out
+
+
+def pose_functions(agents, plan_agents, road, t_end, expect=None, dt=0.2):
+    """{id: function t -> (x, y, heading)} of where every vehicle is according to its plan."""
+    grid = [round(dt * i, 2) for i in range(int(t_end / dt) + 2)]
+    poses = _sample_actor_poses(agents, plan_agents, road, grid, expect=None)
+
+    def at(rows):
+        def f(t):
+            q = max(0.0, min(t / dt, len(rows) - 1.0))
+            i = min(int(q), len(rows) - 2)
+            a, b, u = rows[i], rows[i + 1], q - i
+            return a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] if u < 0.5 else b[2]
+        return f
+    return {v: at(rows) for v, rows in poses.items()}
 
 
 def check_plan_conflicts(agents, plan_agents, expect=None, road=None, duration_s=None, dt=0.2,
@@ -251,13 +295,13 @@ def check_plan_conflicts(agents, plan_agents, expect=None, road=None, duration_s
     return conflicts
 
 
-def deconflict_all_trajectories(agents, plan_agents, idmap, expect, road, duration_s, notes):
+def deconflict_all_trajectories(agents, plan_agents, idmap, expect, road, duration_s, notes, ways=None):
     """Enforce Rule 2 across ALL actors in the built scenario before writing files:
     no two vehicles may intersect/overlap at any t in [0, duration_s] unless they are the designated
     expected collision pair.
 
     Never deletes ego (`v1`) or event actors (`expect["actors"]`) or non-replay scripted actors.
-    For crossroad perpendicular conflicts inside the junction box, tries holding the lower-priority
+    ways: {id: way} of the cars that follow the lanes of a junction. Of two that conflict there, tries holding the lower-priority
     replay car at the stop line until clear before falling back to removing the conflicting replay car."""
     protected = {"v1"}
     if expect and expect.get("actors"):
@@ -275,58 +319,38 @@ def deconflict_all_trajectories(agents, plan_agents, idmap, expect, road, durati
         # Longer moving tracks / earlier actors have higher priority than shorter tracks
         return (3, -len(kt), aid)
 
-    def _try_crossroad_yield(loser, winner, t_conflict):
-        if road is None or road.kind != "crossroad":
-            return False
+    def _try_yield(loser, winner, t_conflict):
+        way = (ways or {}).get(loser)
         pl = plan_agents.get(loser) or {}
         kt = pl.get("kinematic_track")
-        if not kt or len(kt) < 3:
+        if way is None or not kt or len(kt) < 3:
             return False
-        cx, cy = float(road.C[0]), float(road.C[1])
-        half_j = float(road.half_j)
-        # Determine axis and travel direction from first/last points
-        dx_tot = float(kt[-1][1]) - float(kt[0][1])
-        dy_tot = float(kt[-1][2]) - float(kt[0][2])
-        if abs(dx_tot) < 1.0 and abs(dy_tot) < 1.0:
+        # hold at the next stop line the car has in front of it, for the rest of the scenario
+        s_of = [way.along(float(r[1]), float(r[2])) for r in kt]
+        stop = next((q - 3.5 for q in way.stops if q - 3.5 >= s_of[0] + 1.0), None)
+        if stop is None:
             return False
-        is_ew = abs(dx_tot) >= abs(dy_tot)
-        dir_s = 1.0 if (dx_tot if is_ew else dy_tot) >= 0.0 else -1.0
-        center = cx if is_ew else cy
-        c0 = float(kt[0][1]) if is_ew else float(kt[0][2])
-        stop_c = center - dir_s * (half_j + 3.5)
-        # Only yield if the car actually starts BEFORE the stop line and crosses into the junction
-        if (stop_c - c0) * dir_s < 1.0:
-            return False
-        # Hold the vehicle at/before stop_c for the rest of the scenario (clean waiting car at red/yield line)
+        x_s, y_s = way.xy(stop)
         new_kt = []
-        stopped = False
-        for row in kt:
-            tg, wx, wy, h_d, spd = float(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4])
-            c_cur = wx if is_ew else wy
-            if not stopped and (c_cur - stop_c) * dir_s >= 0.0:
-                stopped = True
-            if stopped:
-                c_use = stop_c
-                spd_use = 0.0
+        for row, s in zip(kt, s_of):
+            if s >= stop or (new_kt and new_kt[-1][4] == 0.0 and s >= stop - 0.01):
+                new_kt.append([round(float(row[0]), 2), round(x_s, 2), round(y_s, 2), round(way.heading(stop), 1), 0.0])
             else:
-                c_use = c_cur
-                spd_use = spd
-            nx, ny = (round(c_use, 2), round(wy, 2)) if is_ew else (round(wx, 2), round(c_use, 2))
-            new_kt.append([round(tg, 2), nx, ny, round(h_d, 1), round(spd_use, 2)])
+                new_kt.append([round(float(row[0]), 2)] + list(row[1:5]))
         old_kt = pl["kinematic_track"]
         pl["kinematic_track"] = new_kt
         still = [c for c in check_plan_conflicts(agents, plan_agents, expect=expect, road=road, duration_s=duration_s)
                  if c["a"] == loser or c["b"] == loser]
         if not still:
             pl["speed_kmh"] = round(new_kt[0][4] * 3.6, 1)
-            notes.append("%s: yielded at crossroad stop line to avoid intersecting %s at t=%.1f s"
+            notes.append("%s: yielded at the stop line to avoid intersecting %s at t=%.1f s"
                          % (pl.get("replay") or loser, winner, t_conflict))
             return True
         pl["kinematic_track"] = old_kt
         return False
 
-    def _try_straight_shift(loser, winner, t_conflict):
-        if road is None or road.kind != "straight":
+    def _try_shift(loser, winner, t_conflict):
+        if road is None or loser in (ways or {}):
             return False
         pl = plan_agents.get(loser) or {}
         kt = pl.get("kinematic_track")
@@ -387,10 +411,10 @@ def deconflict_all_trajectories(agents, plan_agents, idmap, expect, road, durati
             winner, loser = loser, winner
         if not (plan_agents.get(loser) or {}).get("replay"):
             break
-        if loser not in yielded and _try_crossroad_yield(loser, winner, t_c):
+        if loser not in yielded and _try_yield(loser, winner, t_c):
             yielded.add(loser)
             continue
-        if loser not in yielded and _try_straight_shift(loser, winner, t_c):
+        if loser not in yielded and _try_shift(loser, winner, t_c):
             yielded.add(loser)
             continue
         rid = (plan_agents.get(loser) or {}).get("replay")

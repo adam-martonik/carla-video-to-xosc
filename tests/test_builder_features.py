@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from agents.stages.stage1_perception import scene_spec
 from agents import scene_builder
 from agents.stages.stage3_map.road_frame import RoadFrame, lane_offset
 
@@ -203,7 +204,7 @@ class TestCutIn(unittest.TestCase):
 class TestCrossroadTrafficAndTiming(unittest.TestCase):
     def _crossroad_spec(self, speed_kmh=50.0, time_s=4.2):
         return {
-            "road": {"type": "crossroad", "lanes_per_direction": 2, "traffic_signals": True, "one_way": False},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2, "traffic_signals": True, "one_way": False},
             "traffic": {"ego_lane_ahead": 2, "left_lane": 2, "right_lane": 0, "oncoming": 1, "rel_speed_kmh": 0.0},
             "ego": {"type": "car", "lane": "right", "speed_kmh": speed_kmh, "behavior": "cruise"},
             "actors": [{"id": "c1", "type": "suv", "relation": "cross_left", "lane": "same", "distance_m": 15.0,
@@ -268,7 +269,7 @@ class TestCrossroadTrafficAndTiming(unittest.TestCase):
 
     def test_straight_road_crossing_vehicle_drives_perpendicular_across_lanes(self):
         spec = {
-            "road": {"type": "straight", "lanes_per_direction": 2, "traffic_signals": False, "one_way": False},
+            "road": {"lanes_per_direction": 2, "traffic_signals": False, "one_way": False},
             "ego": {"type": "car", "lane": "right", "speed_kmh": 50.0, "behavior": "cruise"},
             "actors": [{"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 15.0,
                         "speed_kmh": 20.0, "behavior": "crossing", "color": "black"}],
@@ -282,16 +283,17 @@ class TestCrossroadTrafficAndTiming(unittest.TestCase):
         self.assertGreater(-v2_y_carla, 0.0)
         self.assertLess(poly[-1][1], 0.0)
         self.assertAlmostEqual(poly[0][0], poly[-1][0], places=1)
-        self.assertEqual(plan["road"]["shoulder_m"], 6.0)
+        self.assertEqual(plan["road"]["shoulder_m"], 3.0)            # the road is not widened for the crossing car
         d_start = -v2_y_carla
         d_ego = lane_offset(2, 0)
         t_cross = abs(d_start - d_ego) / (20.0 / 3.6)
-        self.assertAlmostEqual(plan["expect"]["time_s"], t_cross, places=1)
-        self.assertAlmostEqual(v2_x, 15.0 + (50.0 / 3.6) * t_cross, delta=0.5)
+        self.assertAlmostEqual(plan["expect"]["time_s"], 7.0, places=1)              # when and where it was measured
+        self.assertAlmostEqual(v2_x, 15.0 + (50.0 / 3.6) * 7.0, delta=0.5)
+        self.assertAlmostEqual(plan["agents"]["v2"]["start"]["t"], 7.0 - t_cross, places=1)
 
     def test_straight_road_third_party_crossing_keeps_straight_road_and_places_all_cars(self):
         spec = {
-            "road": {"type": "straight", "lanes_per_direction": 2, "traffic_signals": False, "one_way": False},
+            "road": {"lanes_per_direction": 2, "traffic_signals": False, "one_way": False},
             "ego": {"type": "car", "lane": "left", "speed_kmh": 0.0, "behavior": "stopped"},
             "actors": [
                 {"id": "c1", "type": "car", "relation": "cross_left", "lane": "same", "distance_m": 7.5,
@@ -306,7 +308,7 @@ class TestCrossroadTrafficAndTiming(unittest.TestCase):
         tmp, plan, agents, net = build(spec)
         self.addCleanup(tmp.cleanup)
         self.assertEqual(plan["road"]["centerline"], [[0.0, 0.0], [300.0, 0.0]])
-        self.assertEqual(plan["road"]["shoulder_m"], 6.0)
+        self.assertEqual(plan["road"]["shoulder_m"], 3.0)            # the road is not widened for the crossing car
         self.assertEqual(plan["agents"]["v1"]["mode"], "static")
         self.assertAlmostEqual(agents["v1"]["location"][0], 65.0, places=1)
         self.assertAlmostEqual(-agents["v1"]["location"][1], lane_offset(2, 1), places=2)

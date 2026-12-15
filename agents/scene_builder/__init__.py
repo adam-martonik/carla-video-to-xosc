@@ -17,7 +17,7 @@ from agents.scene_builder.constants import (
 from agents.scene_builder.context import DROP, BuildContext, CornerCase
 from agents.scene_builder.corner_case import analyse_corner_case
 from agents.scene_builder.deconflict import (
-    _branch_z_at, _sample_actor_poses, check_plan_conflicts, deconflict_all_trajectories, obb_overlap_2d,
+    _height_at, _sample_actor_poses, check_plan_conflicts, deconflict_all_trajectories, obb_overlap_2d,
 )
 from agents.scene_builder.implant import implant
 from agents.scene_builder.io import _write_json, _write_text
@@ -30,9 +30,9 @@ from agents.scene_builder.maps.net_export import _split_net, write_net, xodr_pie
 from agents.scene_builder.maps.road_model import _on_carriageway, lane_centres, snap_lane
 from agents.scene_builder.output import write_outputs
 from agents.scene_builder.replay import (
-    _in_corridor, _replay_agents, _replay_crossroad_agents, _smooth_lane_offsets, enforce_replay_headway,
+    _in_corridor, _replay_agents, _smooth_lane_offsets, enforce_replay_headway,
 )
-from agents.scene_builder.synthetic_traffic import crossroad_traffic_actors, traffic_actors
+from agents.scene_builder.synthetic_traffic import junction_traffic_actors, traffic_actors
 from agents.stages.stage2_corner_case.run import analyse_case
 from agents.stages.stage3_map.constants import DIVERGE_D_M, DIVERGE_LEN_M, RISE_LEN_M, RISE_START_M, SPLIT_GAP_M
 from agents.stages.stage3_map.run import build_map

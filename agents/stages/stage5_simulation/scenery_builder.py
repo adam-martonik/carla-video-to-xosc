@@ -12,6 +12,7 @@ import math
 import os
 
 from agents.stages.stage5_simulation.road_frame import RoadFrame
+from agents.stages.stage5_simulation.road_plan import lane_gap
 
 LANE_WIDTH = 3.5
 MIN_ROAD_CLEARANCE_M = 2.5
@@ -60,11 +61,14 @@ def _road_half_extents(road_plan, s):
 
 def point_clears_road(road_plan, x_carla, y_carla, margin=MIN_ROAD_CLEARANCE_M):
     """True when CARLA world point `(x_carla, y_carla)` lies strictly outside all drivable lanes, shoulders,
-    fork branches, and crossroad arms/junction box by at least `margin` metres."""
+    fork branches, and all other roads by at least `margin` metres."""
     rp = road_plan or {}
     m = float(margin)
     cl = rp.get("centerline")
     wx, wy = float(x_carla), -float(y_carla)  # SUMO net frame (x east, y north)
+    gap = lane_gap(rp, wx, wy)
+    if gap is not None and gap < m + float(rp.get("shoulder_m", 3.0) or 3.0):
+        return False
     if cl and len(cl) >= 2:
         rf = RoadFrame(cl)
         s, d = rf.to_sd(wx, wy)
@@ -72,12 +76,7 @@ def point_clears_road(road_plan, x_carla, y_carla, margin=MIN_ROAD_CLEARANCE_M):
             return True
         rd, ld = _road_half_extents(rp, s)
         return (d <= rd - m) or (d >= ld + m)
-    # Crossroad centered at (100, 100) in SUMO frame
-    lw = _lane_width(rp)
-    lanes = int(rp.get("lanes", 2) or 2)
-    arm_w = lanes * lw + float(rp.get("shoulder_m", 3.0) or 3.0)
-    cx, cy = 100.0, 100.0
-    return abs(wx - cx) >= arm_w + m and abs(wy - cy) >= arm_w + m
+    return True
 
 
 def box_clears_road(road_plan, cx_carla, cy_carla, half_x, half_y, yaw_carla_deg, margin=MIN_ROAD_CLEARANCE_M):

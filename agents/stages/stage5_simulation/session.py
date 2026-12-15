@@ -19,16 +19,22 @@ import time
 
 from agents.stages.stage5_simulation.intercept import CutInConfig, CutInController
 from agents.stages.stage5_simulation.road_frame import RoadFrame
+from agents.stages.stage5_simulation.road_plan import crossings, lane_width, single_road
 from agents.stages.stage5_simulation.vehicle_types import resolve_carla_blueprint
 from agents.stages.stage5_simulation.xosc_export import TRAJ_SUFFIX, TrajectoryRecorder
 from agents.stages.stage5_simulation.barriers import spawn_barriers
+from agents.stages.stage5_simulation.bridges import spawn_bridges
 from agents.stages.stage5_simulation.camera import _is_vehicle_actor, bgra_bytes_to_bgr, crash_focus_transform, dashcam_mount_transform, predict_dashcam_pose, resolve_dashcam_actors, should_use_first_person_spectator, smooth_camera_pose
-from agents.stages.stage5_simulation.constants import CAR_LENGTH, DT, LANE_WIDTH, MAX_CONTACTS
+from agents.stages.stage5_simulation.constants import CAR_LENGTH, DT, MAX_CONTACTS
 from agents.stages.stage5_simulation.contacts import _cleanup, detect_obb_contact, freeze_actors_for_exit, imminent_kinematic_contact, release_kinematic_to_physics, sample_kinematic_track
 from agents.stages.stage5_simulation.environment import _apply_vehicle_lights, compute_dynamic_light_state, weather_for
 from agents.stages.stage5_simulation.followers import IDMBackgroundFollower, InterceptFollower, RouteFollower
 from agents.stages.stage5_simulation.kinematics import _fork_disp, _has_delayed_start, _launch_velocity_vec, angular_rate_pyr, profile_speed, rel_in_frame, ttc
 from agents.stages.stage5_simulation.routes import _RoutePoint, _to_carla, build_route, polyline_shift, read_objects, sanitize_straight_route
+
+
+TEXTURES_S = 30.0         # time the textures of a new map get before a recording starts
+_DRAWN = set()            # maps (world ids) that have had that time
 
 
 class SimSession:
@@ -158,6 +164,7 @@ class SimSession:
         self.tm.set_random_device_seed(self.seed)
 
         self.actors, self.sensors, self.spawned_ids = {}, [], []
+        self.has_bridges = False
         self.collisions, self.overflow, self.t0_abs = [], [0], [None]
 
         self.result = {"scene_id": self.scene_id, "outcome": "no_collision", "events": [], "plan_note": self.plan.get("note")}
@@ -305,6 +312,10 @@ class SimSession:
         n_bar, n_bar_failed = spawn_barriers(self.world, self.bp_lib, self.plan.get("road"), self.spawned_ids)
         if n_bar or n_bar_failed:
             print(f"[motion] barrier props: {n_bar} placed, {n_bar_failed} could not be spawned")
+        n_br, n_br_failed = spawn_bridges(self.world, self.bp_lib, self.plan.get("road"), self.spawned_ids)
+        self.has_bridges = n_br > 0
+        if n_br or n_br_failed:
+            print(f"[motion] bridges: {n_br} blocks placed, {n_br_failed} could not be spawned")
         try:
             from agents.stages.stage5_simulation import scenery_builder
             n_sc, n_sc_fail = scenery_builder.spawn_scenery(self.world, self.bp_lib, self.plan.get("road"), self.spawned_ids)
@@ -352,7 +363,7 @@ class SimSession:
             x, y = x + sx, y - sy                         # obj coordinates are CARLA frame (y negated)
             off = 0.0
         if off:                                          # timing search: move the spawn point along the lane
-            wp0 = self.world.get_map().get_waypoint(carla.Location(x, y, 0.0), project_to_road=True)
+            wp0 = self.world.get_map().get_waypoint(carla.Location(x, y, z - 2.0), project_to_road=True)
             cand = wp0.next(off) if off > 0 else wp0.previous(-off)
             if cand:
                 x, y = cand[0].transform.location.x, cand[0].transform.location.y
@@ -360,7 +371,7 @@ class SimSession:
         if a["type"] != "pedestrian":
             # just above the road surface under the spawn point, so that the car does not drop onto it (and is not put
             # under a road that climbs)
-            wp_z = self.world.get_map().get_waypoint(carla.Location(x, y, 0.0), project_to_road=True)
+            wp_z = self.world.get_map().get_waypoint(carla.Location(x, y, z - 2.0), project_to_road=True)
             if wp_z is not None and math.hypot(wp_z.transform.location.x - x, wp_z.transform.location.y - y) < 4.0:
                 gz = wp_z.transform.location.z
                 heights = (gz + 0.25, gz + 0.5, gz + 1.0, z)
@@ -457,13 +468,13 @@ class SimSession:
             v_loc = v.get_location()
             route = build_route(self.world.get_map(), v_loc, tgt_carla,
                                 max_len=max(250.0, self.road_frame.length + 50.0))
-            if self.road_pl.get("centerline") and tgt_carla:
+            if single_road(self.road_pl) and tgt_carla:
                 route = sanitize_straight_route(route, (v_loc.x, v_loc.y), tgt_carla[-1], self.road_frame, _RoutePoint, carla.Location,
                                                 road_plan=self.road_pl)
         else:
             route = [_RoutePoint(v.get_location())]
         return RouteFollower(v, route, speed, bool(spec.get("avoid", False)),
-                             road_frame=(self.road_frame if self.road_pl.get("centerline") else None))
+                             road_frame=(self.road_frame if single_road(self.road_pl) else None))
 
     def _setup_view(self):
         """Camera state, traffic signals, spectator pose, sensor rig, recording cameras and dashcams."""
@@ -482,8 +493,8 @@ class SimSession:
 
         self.fp_sync_fn[0] = self._sync_first_person_spectator
 
-        # On crossroad scenarios, align traffic signals with VLM-detected ego signal state (default Green)
-        if not self.road_pl.get("centerline") and self.ego in self.actors and self.actors[self.ego].is_alive:
+        # At junctions, align traffic signals with VLM-detected ego signal state (default Green)
+        if crossings(self.road_pl) and self.ego in self.actors and self.actors[self.ego].is_alive:
             try:
                 el = self.actors[self.ego].get_location()
                 ey_rad = math.radians(self.actors[self.ego].get_transform().rotation.yaw)
@@ -595,6 +606,13 @@ class SimSession:
                     json.dump(self.spawned_ids, open(self.ids_fn, "w"))
                     # Warm up camera post-processing / auto-exposure while vehicles are still braked so frame 0 is clean
                     n_warm = 5 if self.smart_rig is not None else 2
+                    if self.record_path and self.world.id not in _DRAWN:
+                        _DRAWN.add(self.world.id)
+                        # a map that was just loaded is drawn as a grey checkerboard until its textures are there
+                        t_ready = time.time() + TEXTURES_S
+                        while time.time() < t_ready:
+                            self.world.tick()
+                            time.sleep(0.2)
                     for warm_i in range(n_warm):
                         self.world.tick()
                         for q_w in [self.cam_q] + [ds["q"] for ds in self.dash_streams]:
@@ -627,6 +645,12 @@ class SimSession:
         except Exception as e:
             print(f"[motion] camera/sensor setup warning: {e}")
 
+    def _crash_cam(self, cx, cy, yaw, **kw):
+        """Chase camera pose: measured from the road the ego car is on, and low enough to pass under the bridges of the scene."""
+        z = self.actors[self.ego].get_location().z if self.ego in self.actors and self.actors[self.ego].is_alive else 0.0
+        x, y, h, pitch, yaw = crash_focus_transform(cx, cy, yaw, height_m=3.6 if self.has_bridges else 7.5, **kw)
+        return x, y, round(h + max(z, 0.0), 3), pitch, yaw
+
     def _chase_target_pose(self):
         if self.locked_cam_target is not None:
             # after the contact: follow the crash pair (the cars keep moving while they brake), looking the way the ego
@@ -634,34 +658,34 @@ class SimSession:
             ha, hb, yaw0 = self.locked_cam_target
             if ha in self.actors and hb in self.actors and self.actors[ha].is_alive and self.actors[hb].is_alive:
                 la, lb = self.actors[ha].get_location(), self.actors[hb].get_location()
-                return crash_focus_transform(0.5 * (la.x + lb.x), 0.5 * (la.y + lb.y), yaw0, back_m=16.0, side_m=0.0, height_m=7.5)
+                return self._crash_cam(0.5 * (la.x + lb.x), 0.5 * (la.y + lb.y), yaw0, back_m=16.0, side_m=0.0)
             return self.cur_cam_pose
         if self.ego in self.actors and self.actors[self.ego].is_alive:
             el = self.actors[self.ego].get_location()
             ey = self.actors[self.ego].get_transform().rotation.yaw
             if len(self.exp_actors) >= 2 and self.ego not in self.exp_actors and self.exp_actors[0] in self.actors and self.exp_actors[1] in self.actors:
                 la, lb = self.actors[self.exp_actors[0]].get_location(), self.actors[self.exp_actors[1]].get_location()
-                return crash_focus_transform(0.5 * (la.x + lb.x), 0.5 * (la.y + lb.y), ey,
-                                             back_m=16.0, side_m=0.0, height_m=7.5)
+                return self._crash_cam(0.5 * (la.x + lb.x), 0.5 * (la.y + lb.y), ey,
+                                             back_m=16.0, side_m=0.0)
             spd_ego = float(self.pa.get(self.ego, {}).get("speed_kmh", 0.0))
             if spd_ego >= 5.0:
                 # Look slightly ahead of moving ego so crossing/cut-in vehicles stay centered
                 rad = math.radians(ey)
-                return crash_focus_transform(el.x + 8.0 * math.cos(rad), el.y + 8.0 * math.sin(rad), ey,
-                                             back_m=16.0, side_m=0.0, height_m=7.5)
+                return self._crash_cam(el.x + 8.0 * math.cos(rad), el.y + 8.0 * math.sin(rad), ey,
+                                             back_m=16.0, side_m=0.0)
             if len(self.exp_actors) >= 2 and self.exp_actors[0] in self.actors and self.exp_actors[1] in self.actors:
                 la, lb = self.actors[self.exp_actors[0]].get_location(), self.actors[self.exp_actors[1]].get_location()
-                return crash_focus_transform(0.5 * (la.x + lb.x), 0.5 * (la.y + lb.y), ey,
-                                             back_m=16.0, side_m=0.0, height_m=7.5)
+                return self._crash_cam(0.5 * (la.x + lb.x), 0.5 * (la.y + lb.y), ey,
+                                             back_m=16.0, side_m=0.0)
             if len(self.exp_actors) == 1 and self.exp_actors[0] != self.ego and self.exp_actors[0] in self.actors and self.actors[self.exp_actors[0]].is_alive:
                 tl_a = self.actors[self.exp_actors[0]].get_location()
                 ty_a = self.actors[self.exp_actors[0]].get_transform().rotation.yaw
                 rad = math.radians(ty_a)
-                return crash_focus_transform(tl_a.x + 8.0 * math.cos(rad), tl_a.y + 8.0 * math.sin(rad), ty_a,
-                                             back_m=16.0, side_m=0.0, height_m=7.5)
+                return self._crash_cam(tl_a.x + 8.0 * math.cos(rad), tl_a.y + 8.0 * math.sin(rad), ty_a,
+                                             back_m=16.0, side_m=0.0)
             rad = math.radians(ey)
-            return crash_focus_transform(el.x + 12.0 * math.cos(rad), el.y + 12.0 * math.sin(rad), ey,
-                                         back_m=16.0, side_m=0.0, height_m=7.5)
+            return self._crash_cam(el.x + 12.0 * math.cos(rad), el.y + 12.0 * math.sin(rad), ey,
+                                         back_m=16.0, side_m=0.0)
         return None
 
     def _first_person_tf(self, lead_s=DT, update_history=False):
@@ -842,7 +866,7 @@ class SimSession:
             rem_pts = [_RoutePoint(k_act.get_location())]
         fol_idm = IDMBackgroundFollower(
             k_act, rem_pts, max(float(ksp) * 3.6, 15.0),
-            road_frame=(self.road_frame if self.road_pl.get("centerline") else None),
+            road_frame=(self.road_frame if single_road(self.road_pl) else None),
         )
         fol_idm.hazard_stop = bool(hazard)
         self.followers[k_aid] = fol_idm
@@ -987,7 +1011,7 @@ class SimSession:
                 if ks_f >= float(fk.get("s_b", 1e9)):
                     secs_f = self.road_pl.get("sections") or []
                     sc_f = next((x for x in secs_f if ks_f < float(x["s1"])), secs_f[-1]) if secs_f else {"m": 0, "n": int(self.road_pl.get("lanes", 2))}
-                    on_br = (kd_f > -int(sc_f["m"]) * LANE_WIDTH) if fk.get("side") == "left" else (kd_f < -(int(sc_f["m"]) + int(sc_f["n"])) * LANE_WIDTH)
+                    on_br = (kd_f > -int(sc_f["m"]) * lane_width(self.road_pl)) if fk.get("side") == "left" else (kd_f < -(int(sc_f["m"]) + int(sc_f["n"])) * lane_width(self.road_pl))
                     if on_br:
                         _, z_br = _fork_disp(fk, ks_f)
                         z_hint = z_br

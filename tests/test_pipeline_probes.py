@@ -1,4 +1,5 @@
 import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -148,15 +149,16 @@ class TestPipelineHelpers(unittest.TestCase):
         spec = self._spec({})
         ready = {"status": "best_effort", "iterations": 4, "expect": {"type": "collision", "actors": ["v1", "v2"], "time_s": 7.0},
                  "history": [{"detail": {"reasons": ["no contact between v1 and v2"]}},
-                             {"detail": {"reasons": ["direction: front contact, expected side"], "direction": "front", "contact_t_sim": 7.3}}],
-                 "map_fallback": "CARLA rejected the curved map"}
+                             {"detail": {"reasons": ["direction: front contact, expected side"], "direction": "front", "contact_t_sim": 7.3}}]}
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, local_pipeline.SCENE_ID + "_motion.json"), "w", encoding="utf-8") as f:
+                f.write('{"incomplete": ["the ways of c1 and c2 do not meet"]}')
             txt = local_pipeline.report(tmp, spec, ready)
         self.assertIn("best_effort after 4 run(s)", txt)
         self.assertIn("direction: front", txt)
         self.assertIn("failed rule: direction: front contact, expected side", txt)
-        self.assertIn("CARLA rejected the curved map", txt)
+        self.assertIn("incomplete: the ways of c1 and c2 do not meet", txt)
 
     def test_parse_caption_handles_prose_and_explicit_speeds(self):
         self.assertAlmostEqual(local_pipeline.parse_caption(1.0, "The road has two lanes. The speed is 54 MPH.")["speed_kmh"], 54 * 1.609, places=2)
@@ -346,12 +348,12 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(local_pipeline.ego_speed_near(dense_caps, 1.0), 51.0)
 
     def test_refine_does_not_turn_low_probe_road_into_crossroad_from_caption_echo(self):
-        spec, _ = scene_spec.normalize({"road": {"type": "straight", "lanes_per_direction": 1}})
+        spec, _ = scene_spec.normalize({"road": {"lanes_per_direction": 1}})
         caps = [{"t": 12.0 + 0.5 * i, "text": "it is an intersection with another road", "speed_kmh": None}
                 for i in range(10)]
         roads = {"lanes": 1, "lane_probs": {"A": 0.6, "B": 0.3, "C": 0.1}, "intersection": 0.33}
         out = local_pipeline.refine(spec, caps, [], 20.0, roads=roads, t_crash=14.2)
-        self.assertEqual(out["road"]["type"], "straight")
+        self.assertEqual(out["road"]["features"], [])
         self.assertFalse(out["road"]["traffic_signals"])
 
     def test_analyse_crash_window_maneuver_probe_detects_straight_road_crossing_and_color(self):
@@ -378,9 +380,9 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(crash["first_vehicle"]["approach"], "crossing_from_left")
         self.assertEqual(crash["first_vehicle"]["color"], "black")
         self.assertIn("maneuver", crash["probabilities"])
-        spec, _ = scene_spec.normalize({"road": {"type": "straight"}})
+        spec, _ = scene_spec.normalize({"road": {}})
         local_pipeline.apply_crash(spec, crash, 14.2)
-        self.assertEqual(spec["road"]["type"], "straight")
+        self.assertEqual(spec["road"]["features"], [])
 
     def test_ego_motion_metrics_detects_stopped_ego_on_2_and_moving_on_v1_v3(self):
         import os
@@ -419,11 +421,11 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertAlmostEqual(c2["speed_kmh"], 39 * 1.609, places=2)
 
     def test_reconcile_one_way_promotes_divided_highway_and_preserves_two_way(self):
-        hw, _ = scene_spec.normalize({"road": {"type": "straight", "one_way": False, "edge_right": "barrier"}})
+        hw, _ = scene_spec.normalize({"road": {"one_way": False, "edge_right": "barrier"}})
         local_pipeline.reconcile_one_way(hw, yellow_left=0.02, tracks=[{"kind": "same"}] * 4)
         self.assertTrue(hw["road"]["one_way"])
 
-        two_way, _ = scene_spec.normalize({"road": {"type": "straight", "one_way": False, "edge_right": "shoulder"}})
+        two_way, _ = scene_spec.normalize({"road": {"one_way": False, "edge_right": "shoulder"}})
         local_pipeline.reconcile_one_way(two_way, yellow_left=0.65, tracks=[{"kind": "same"}] * 4)
         self.assertFalse(two_way["road"]["one_way"])
 
@@ -431,7 +433,7 @@ class TestPipelineHelpers(unittest.TestCase):
         # 4-lane highway (ego in rightmost lane): d=6.7m is inside the ego carriageway (left edge at 12.25m)
         # and post-crash tracks after t_ev=10.1s must not block one-way promotion.
         hw, _ = scene_spec.normalize({
-            "road": {"type": "straight", "one_way": False, "lanes_per_direction": 4, "edge_right": "barrier"},
+            "road": {"one_way": False, "lanes_per_direction": 4, "edge_right": "barrier"},
             "ego": {"lane": "right", "behavior": "cruise", "speed_kmh": 75.0},
             "event": {"type": "collision", "actor_id": "c1", "time_s": 10.1},
         })
@@ -450,7 +452,7 @@ class TestPipelineHelpers(unittest.TestCase):
 
         # Genuine fast opposite-carriageway oncoming track (2-lane undivided road, d=+7.0m > 5.25-1.0) keeps two-way
         two_way, _ = scene_spec.normalize({
-            "road": {"type": "straight", "one_way": False, "lanes_per_direction": 2, "edge_right": "barrier"},
+            "road": {"one_way": False, "lanes_per_direction": 2, "edge_right": "barrier"},
             "ego": {"lane": "right", "behavior": "cruise", "speed_kmh": 60.0},
             "event": {"type": "collision", "actor_id": "c1", "time_s": 10.0},
         })
@@ -462,7 +464,7 @@ class TestPipelineHelpers(unittest.TestCase):
 
     def test_reconcile_one_way_flips_false_one_way_to_two_way_on_yellow_px_or_oncoming(self):
         # Video 2 case: road_edges misclassified two-way arterial with yellow centerline + oncoming tracks as one_way
-        art, _ = scene_spec.normalize({"road": {"type": "straight", "one_way": True, "lanes_per_direction": 2}})
+        art, _ = scene_spec.normalize({"road": {"one_way": True, "lanes_per_direction": 2}})
         art["replay"] = [{"id": "r5", "type": "car", "color": "gray", "kind": "parked",
                           "path": [[0.0, 60.0, 7.0], [2.0, 40.0, 7.0]], "speed": [[0.0, 36.0], [2.0, 36.0]]}]
         tracks = [{"id": 5, "kind": "oncoming", "d": [7.0, 7.0], "v": [-10.0, -10.0], "first_t": 2.0}]
@@ -497,7 +499,7 @@ class TestPipelineHelpers(unittest.TestCase):
     def test_apply_crash_preserves_uncovered_traffic_bins_with_partial_bg_tracked(self):
         # Crossroad where bg_tracked sees ego_lane_ahead + cross_right, but 0 left_lane cars: left_lane traffic must survive
         spec, _ = scene_spec.normalize({
-            "road": {"type": "crossroad", "lanes_per_direction": 2},
+            "road": {"features": [scene_spec.four_way(2)], "lanes_per_direction": 2},
             "ego": {"lane": "right", "speed_kmh": 50.0, "behavior": "cruise"},
             "traffic": {"ego_lane_ahead": 2, "left_lane": 5, "right_lane": 2, "oncoming": 1},
         })

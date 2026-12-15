@@ -1,28 +1,81 @@
 """
 Implant: put the corner case (ctx.case) onto the map (ctx.road).
 
-Steps, in order: place_ego -> add_synthetic_traffic -> plan_third_party -> place_actors ->
+Steps, in order: classify -> place_ego -> add_synthetic_traffic -> plan_third_party -> place_actors ->
 finish_expectations. The road is only ever asked through map_road.py.
 """
 import math
 
 from agents.stages.stage4_imprint.road_frame import lane_offset
-from agents.stages.stage4_imprint.constants import TRAFFIC_LANES, W
+from agents.stages.stage4_imprint.constants import CHANGE_S, TRAFFIC_LANES
 from agents.stages.stage4_imprint.context import DROP
 from agents.stages.stage4_imprint.expectations import event_expectation
-from agents.stages.stage4_imprint.implant_actors import place_crossroad_actor, place_cut_in, place_pedestrian, place_straight_actor
-from agents.stages.stage4_imprint.kinematics import _estimate_polyline_arrival_s
-from agents.stages.stage4_imprint.synthetic_traffic import crossroad_traffic_actors, traffic_actors
+from agents.stages.stage4_imprint.implant_actors import place_cut_in, place_junction_actor, place_pedestrian, place_road_actor
+from agents.stages.stage4_imprint.junction import crosses, ego_start as ego_start_at_junction, pick_junction, plan_pair
+from agents.stages.stage4_imprint.kinematics import _ego_travel, _estimate_polyline_arrival_s
+from agents.stages.stage4_imprint.lane_net import rounded
+from agents.stages.stage4_imprint.synthetic_traffic import junction_traffic_actors, traffic_actors
+
+
+def classify(ctx):
+    """What the road offers for this case: the junction on the ego car's way, and whether a vehicle that crosses the road comes
+    from beside it because no side road was seen."""
+    ctx.junction = pick_junction(ctx)
+    case = ctx.case
+    if case.third_party and ctx.junction is None and crosses(case.ev_actor) and case.ev2["type"] != "pedestrian" \
+            and case.ev2["relation"] in ("behind", "beside"):
+        ctx.crosses_road = True
+        ctx.turns_across = not ctx.road.one_way and case.ev_actor["relation"] == "cross_left" and case.ev_actor["behavior"] == "turning_left"
+
+
+def ego_lane_changes(ctx):
+    """The lanes the ego car was seen to change to, as far as the map has them. ctx.lane_idx becomes its lane at the event."""
+    case, road = ctx.case, ctx.road
+    changes = case.ego.get("lane_changes") or []
+    if not changes or case.ego["behavior"] == "stopped":
+        return
+    if road.bent or ctx.junction is not None:
+        ctx.notes.append("the ego car's lane changes are left out: it turns off or crosses a junction")
+        return
+    travel = _ego_travel({"mode": "drive", "speed_profile": case.ego.get("speed_profile")}, case.v_e)
+    s_event, lane = case.s_ego0_est + travel(case.T), ctx.lane_start
+    for c in changes:
+        s = case.s_ego0_est + c["at_m"]
+        if not 0.0 < s < road.end_s:
+            continue
+        new = road.clamp_lane(s, lane + c["lanes"])
+        if new != lane + c["lanes"]:
+            ctx.notes.append("lane change of the ego car at %.0f m: that lane was not seen, it takes the nearest one" % c["at_m"])
+        if new != lane:
+            lane = new
+            ctx.ego_lanes.append((s, lane))
+            if s <= s_event:
+                ctx.lane_idx = lane
+
+
+def _lane_change_line(ctx, s0, s1):
+    """Points along the ego car's lanes from s0 to s1, with a smooth change of CHANGE_S seconds around every lane change."""
+    road = ctx.road
+    half = 0.5 * max(CHANGE_S * ctx.case.v_e, 15.0)
+    pts, s = [], s0
+    while True:
+        d = before = lane_offset(road.L, ctx.lane_start, road.W)
+        for s_c, lane in ctx.ego_lanes:
+            f = max(0.0, min(1.0, (s - s_c + half) / (2.0 * half)))
+            to = lane_offset(road.L, lane, road.W)
+            d += (to - before) * f * f * (3.0 - 2.0 * f)
+            before = to
+        pts.append(road.frame.to_xy(s, d))
+        if s >= s1:
+            return pts
+        s = min(s + 2.0, s1)
 
 
 def place_ego(ctx):
     """Ego car: start pose, path, stop behaviour, conflict point and the time it gets there."""
     agents = ctx.agents
     agg_long_m = ctx.case.agg_long_m
-    conflict = ctx.conflict
-    crossroad_tp_straight = ctx.case.crossroad_tp_straight
     ego = ctx.case.ego
-    ego_x = ctx.ego_x
     ev_actor = ctx.case.ev_actor
     event = ctx.case.event
     lane_idx = ctx.lane_idx
@@ -33,7 +86,7 @@ def place_ego(ctx):
     s_ego0_est = ctx.case.s_ego0_est
     spec = ctx.spec
     stop_behaviours = ctx.stop_behaviours
-    straight_tp_cross = ctx.case.straight_tp_cross
+    crosses_road = ctx.crosses_road
     T = ctx.case.T
     third_party = ctx.case.third_party
     v_e = ctx.case.v_e
@@ -43,15 +96,7 @@ def place_ego(ctx):
 
     # ---- ego geometry ---------------------------------------------------------------------------------
     s_ego = s_ego0_est
-    if road.kind == "straight":
-        heading = road.lane_heading(s_ego)
-        end_pt = road.end_point(lane_idx)
-    else:
-        ego_x = road.northbound_x(lane_idx)
-        heading = 90.0
-        along = lambda p: p[1]
-        ego_xy = None
-        end_pt = [ego_x, road.C[1] + 90.0]
+    end_pt = road.end_point(ctx.ego_lanes[-1][1] if ctx.ego_lanes else lane_idx)
 
     stop_behaviours = ego["behavior"] in ("slow_to_stop", "stopped")
     miss_needs_avoid = (
@@ -68,76 +113,46 @@ def place_ego(ctx):
         if not miss_needs_avoid:
             plan_ego["avoid"] = False
 
-    # conflict point with the event actor (for crossing actors on a crossroad)
-    conflict = None
-    if ev_actor is not None and road.kind == "crossroad" and ev_actor["relation"] in ("cross_left", "cross_right") \
-            and ev_actor["type"] != "pedestrian" and not crossroad_tp_straight:
-        ay = road.eastbound_y(0) if ev_actor["relation"] == "cross_left" else road.westbound_y(0)
-        conflict = (ego_x, ay)
-    elif ev_actor is not None and ev_actor["type"] == "pedestrian":
-        conflict = None
-
     # ---- ego start and path ---------------------------------------------------------------------------
-    if road.kind == "crossroad":
-        if crossroad_tp_straight and ego["behavior"] == "stopped":
-            y0 = road.C[1] - road.half_j - 4.0
-            plan_ego = {"mode": "static"}
-            t_ego_conflict = T
-        elif stop_behaviours:
-            # the ego car stops short of the conflict point (collision: close enough for contact, near miss: a bit further)
-            gap = {"collision": 1.5, "near_miss": 4.0}.get(event["type"], 8.0) if conflict else (road.half_j + 2.0)
-            stop_y = (conflict[1] - gap) if conflict else (road.C[1] - road.half_j - 2.0)
-            brake_dist = v_e * v_e / (2 * 3.0)
-            d_start = brake_dist + 14.0 if v_e > 3 else 14.0
-            y0 = stop_y - d_start
-            if ego["behavior"] != "stopped" or v_e > 3:
-                plan_ego["path"] = [[ego_x, stop_y]]
-            else:
-                plan_ego["path"] = [[ego_x, stop_y + 6.0]]
-                y0 = stop_y
-            plan_ego["avoid"] = False
-            t_ego_conflict = T
-        else:
-            if conflict:
-                T_eff = min(T, 95.0 / max(v_e, 1.0))          # the ego car reaches the conflict point at the event time
-                y0 = conflict[1] - v_e * T_eff
-                t_ego_conflict = T_eff
-            elif spec.get("variant") and ev_actor is not None and (ev_actor["relation"] == "beside" or ev_actor["behavior"] == "cutting_in"):
-                y0 = road.C[1] - 90.0
-                t_ego_conflict = T
-            else:
-                y0 = road.C[1] - 45.0
-                t_ego_conflict = T
-            plan_ego["path"] = [end_pt]
-            if ego["behavior"] == "turn_left":
-                plan_ego["path"] = [[road.C[0] - 60.0, road.C[1] + road.off(1 if road.L > 1 else 0)]]
-            elif ego["behavior"] == "turn_right":
-                plan_ego["path"] = [[road.C[0] + 60.0, road.C[1] - road.off(0)]]
-        y0 = max(y0, road.C[1] - 95.0)
-        if not stop_behaviours and conflict is not None and not third_party:
-            t_ego_conflict = (conflict[1] - y0) / max(v_e, 1.0)
-        agents["v1"] = {"type": ego["type"], "x": ego_x, "y": y0, "heading": 90.0}
-    else:
-        x0, y0 = road.lane_point(s_ego, lane_idx)
-        plan_ego["path"] = [end_pt]
-        t_ego_conflict = T
-        agents["v1"] = {"type": ego["type"], "x": x0, "y": y0, "heading": road.lane_heading(s_ego)}
-        if (straight_tp_cross or spec.get("ego_s_start") is not None) and ego["behavior"] == "stopped":
-            plan_ego = {"mode": "static"}
-        elif stop_behaviours:
-            stop_s = s_ego + v_e * v_e / (2 * 3.0) + 6.0
-            plan_ego["path"] = [list(road.lane_point(stop_s, lane_idx))]
-            plan_ego["avoid"] = False
+    ctx.stop_behaviours = stop_behaviours
+    t_ego_conflict = T
+    differs = None
+    if ctx.junction is not None:
+        s_ego, differs, t_ego_conflict = ego_start_at_junction(ctx)
+    x0, y0 = road.lane_point(s_ego, ctx.lane_start if ctx.ego_lanes else lane_idx)
+    agents["v1"] = {"type": ego["type"], "x": x0, "y": y0, "heading": road.lane_heading(s_ego)}
+    plan_ego["path"] = [end_pt]
+    if ctx.junction is not None:
+        if differs is not None:
+            plan_ego = differs if differs.get("mode") == "static" else {**plan_ego, **differs}
+    elif (crosses_road or spec.get("ego_s_start") is not None) and ego["behavior"] == "stopped":
+        plan_ego = {"mode": "static"}
+    elif stop_behaviours:
+        stop_s = s_ego + v_e * v_e / (2 * 3.0) + 6.0
+        plan_ego["path"] = [list(road.lane_point(stop_s, lane_idx))]
+        plan_ego["avoid"] = False
+    if road.bent and plan_ego.get("mode") == "drive":
+        # the way turns off or goes round: every point of it is given
+        way = road.lane_way(lane_idx)
+        s_w, dest = way.along(x0, y0), way.along(*plan_ego.pop("path")[0])
+        x0, y0 = way.xy(s_w)
+        agents["v1"].update({"x": x0, "y": y0, "heading": way.heading(s_w)})
+        pts = way.part(s_w, max(dest, s_w + 2.0), 1.0)
+        # a driver goes round in one sweep: at every kink the simulated one would slow down as for a tight turn
+        plan_ego["polyline"] = [[round(x, 2), round(y, 2)] for x, y in (rounded(pts) if way.ring and event["type"] == "none" else pts)]
+    elif ctx.ego_lanes and plan_ego.get("mode") == "drive":
+        dest = road.frame.to_sd(*plan_ego.pop("path")[0])[0]
+        pts = _lane_change_line(ctx, s_ego, max(dest, s_ego + 2.0))
+        agents["v1"].update({"x": pts[0][0], "y": pts[0][1]})
+        plan_ego["polyline"] = [[round(x, 2), round(y, 2)] for x, y in pts]
     if ego.get("color"):
         plan_ego["color"] = ego["color"]
     if ego.get("speed_profile") and plan_ego.get("mode") == "drive":
         plan_ego["speed_profile"] = ego["speed_profile"]          # the ego speed the video overlay printed, in sim time
+        if event["type"] == "none":                               # how it followed the others is in that speed already
+            plan_ego["avoid"] = False
     plan_agents["v1"] = plan_ego
-    ego_start = (agents["v1"]["x"], agents["v1"]["y"])
     ctx.agents = agents
-    ctx.conflict = conflict
-    ctx.ego_start = ego_start
-    ctx.ego_x = ego_x
     ctx.expect = expect
     ctx.plan_agents = plan_agents
     ctx.plan_ego = plan_ego
@@ -150,7 +165,6 @@ def add_synthetic_traffic(ctx):
     """Rule 3: synthetic filler traffic only when no measured replay tracks exist."""
     actors = ctx.actors
     ego = ctx.case.ego
-    ego_start = ctx.ego_start
     lane_idx = ctx.lane_idx
     notes = ctx.notes
     road = ctx.road
@@ -161,10 +175,10 @@ def add_synthetic_traffic(ctx):
     tr = spec.get("traffic") or {}
     # Rule 3: Never invent synthetic traffic actors when measured video replay tracks are present.
     if any(tr.get(k, 0) for k in TRAFFIC_LANES) and not spec.get("replay"):
-        if road.kind == "straight":
+        if ctx.junction is None:
             extra, tnotes = traffic_actors(tr, ego["speed_kmh"], T, lane_idx, road, actors, s_ego0=s_ego)
         else:
-            extra, tnotes = crossroad_traffic_actors(tr, ego["speed_kmh"], lane_idx, road, actors, ego_start[1])
+            extra, tnotes = junction_traffic_actors(tr, ego["speed_kmh"], lane_idx, road, actors, s_ego, ctx.junction)
         actors = actors + extra
         notes += tnotes
     ctx.actors = actors
@@ -174,17 +188,14 @@ def add_synthetic_traffic(ctx):
 def plan_third_party(ctx):
     """Timing of a crash between two other road users (incl. the oncoming left turn, LTAP)."""
     agg_dt = ctx.case.agg_dt
-    cr_tp_ay = ctx.cr_tp_ay
-    cr_tp_t_c2 = ctx.cr_tp_t_c2
-    crossroad_tp_straight = ctx.case.crossroad_tp_straight
     ev2 = ctx.case.ev2
     ev_actor = ctx.case.ev_actor
     lane_idx = ctx.lane_idx
     road = ctx.road
     s_ego = ctx.s_ego
     shoulder_m = ctx.shoulder_m
-    straight_tp_cross = ctx.case.straight_tp_cross
-    straight_tp_ltap = ctx.case.straight_tp_ltap
+    crosses_road = ctx.crosses_road
+    turns_across = ctx.turns_across
     T = ctx.case.T
     t_shift = ctx.case.t_shift
     tp_cross_s = ctx.tp_cross_s
@@ -194,25 +205,25 @@ def plan_third_party(ctx):
     tp_t_c2 = ctx.tp_t_c2
     tp_t_cross = ctx.tp_t_cross
 
-    tp_cross_s = (s_ego + min(max(ev_actor["distance_m"], 6.5), 11.0)) if straight_tp_cross else None
-    tp_k2 = (max(lane_idx - 1, 0) if ev2["lane"] == "right" else min(lane_idx + 1, road.L - 1)) if (straight_tp_cross or crossroad_tp_straight) else None
-    if straight_tp_cross:
+    tp_cross_s = (s_ego + min(max(ev_actor["distance_m"], 6.5), 11.0)) if crosses_road else None
+    tp_k2 = (max(lane_idx - 1, 0) if ev2["lane"] == "right" else min(lane_idx + 1, road.L - 1)) if crosses_road else None
+    if crosses_road:
         tp_k2 = road.clamp_lane(tp_cross_s, tp_k2)
     tp_t_cross = None
     tp_t_c2 = None
     tp_c1_delay = 0.0
     tp_ltap_sd = None
     tp_ltap_prof = None
-    if straight_tp_cross:
-        d_left_tp = (0.0 if road.one_way else road.Lw * W) + shoulder_m - 1.5
+    if crosses_road:
+        d_left_tp = (0.0 if road.one_way else road.Lw * road.W) + shoulder_m - 1.5
         d_right_tp = road.right_edge_d(tp_cross_s) - (shoulder_m - 1.5)
         d_start_tp = d_left_tp if ev_actor["relation"] == "cross_left" else d_right_tp
-        d_conf_tp = lane_offset(road.L, tp_k2)
-        if straight_tp_ltap:
+        d_conf_tp = lane_offset(road.L, tp_k2, road.W)
+        if turns_across:
             # Oncoming Left-Turn Across Path (LTAP): start driving normally in the inner oncoming lane
             # (d = +0.5*W, westbound) for 10 m, then execute a smooth 90-degree cubic-Bezier left turn
             # across both eastbound lanes through (tp_cross_s, d_conf_tp) and onto the right shoulder.
-            d_opp = 0.5 * W
+            d_opp = 0.5 * road.W
             r_turn = 11.0
             l_straight = 10.0
             s_turn = tp_cross_s + r_turn
@@ -266,19 +277,6 @@ def plan_third_party(ctx):
                 t_c1_tp = tp_t_cross
                 tp_t_c2 += shift_up
             tp_c1_delay = max(0.0, t_c1_tp - tp_t_cross)
-    cr_tp_ay = cr_tp_px = cr_tp_t_c2 = cr_tp_t_c1 = None
-    if crossroad_tp_straight:
-        left_cr = ev_actor["relation"] == "cross_left"
-        cr_tp_ay = road.eastbound_y(0) if left_cr else road.westbound_y(0)
-        cr_tp_px = road.northbound_x(tp_k2)
-        v_c2_cr = max(ev2["speed_kmh"] / 3.6, 1.0)
-        max_t_c2 = (cr_tp_ay - (road.C[1] - 95.0)) / v_c2_cr
-        cr_tp_t_c2 = max(1.8, min(T, max_t_c2))
-        cr_tp_t_c1 = max(1.0, cr_tp_t_c2 + float(agg_dt or 0.0))
-    ctx.cr_tp_ay = cr_tp_ay
-    ctx.cr_tp_px = cr_tp_px
-    ctx.cr_tp_t_c1 = cr_tp_t_c1
-    ctx.cr_tp_t_c2 = cr_tp_t_c2
     ctx.tp_c1_delay = tp_c1_delay
     ctx.tp_cross_s = tp_cross_s
     ctx.tp_k2 = tp_k2
@@ -299,14 +297,16 @@ def place_actors(ctx):
         v_a = a["speed_kmh"] / 3.6
         beh = a["behavior"]
         lane_k = lane_idx if a["lane"] == "same" else (min(lane_idx + 1, road.L - 1) if a["lane"] == "left" else max(lane_idx - 1, 0))
-        if a["type"] == "pedestrian":
+        if a["id"] in ctx.pair:
+            ctx.agents[vid], spec_p = ctx.pair[a["id"]]
+        elif a["type"] == "pedestrian":
             spec_p = place_pedestrian(ctx, a, vid, is_ev, v_a, beh, lane_k)
         elif a["relation"] == "beside" or beh == "cutting_in":
             spec_p = place_cut_in(ctx, a, vid, is_ev, v_a, beh, lane_k)
-        elif road.kind == "straight":
-            spec_p = place_straight_actor(ctx, a, vid, is_ev, v_a, beh, lane_k)
-        else:   # crossroad
-            spec_p = place_crossroad_actor(ctx, a, vid, is_ev, v_a, beh, lane_k)
+        elif ctx.junction is None:
+            spec_p = place_road_actor(ctx, a, vid, is_ev, v_a, beh, lane_k)
+        else:
+            spec_p = place_junction_actor(ctx, a, vid, is_ev, v_a, beh, lane_k)
         if spec_p is DROP:
             continue
         if spec_p is not None and a.get("color"):
@@ -319,8 +319,6 @@ def place_actors(ctx):
 def finish_expectations(ctx):
     """Third-party expectation, dashcam actors, and the default expectation."""
     agents = ctx.agents
-    cr_tp_t_c2 = ctx.cr_tp_t_c2
-    crossroad_tp_straight = ctx.case.crossroad_tp_straight
     dashcam_resolved = ctx.dashcam_resolved
     ev2 = ctx.case.ev2
     ev_actor = ctx.case.ev_actor
@@ -328,13 +326,13 @@ def finish_expectations(ctx):
     expect = ctx.expect
     idmap = ctx.idmap
     spec = ctx.spec
-    straight_tp_cross = ctx.case.straight_tp_cross
+    crosses_road = ctx.crosses_road
     T = ctx.case.T
     third_party = ctx.case.third_party
     tp_t_c2 = ctx.tp_t_c2
 
-    if third_party:
-        t_third = tp_t_c2 if straight_tp_cross else (cr_tp_t_c2 if crossroad_tp_straight else T)
+    if third_party and not ctx.incomplete:
+        t_third = tp_t_c2 if crosses_road else ctx.pair_t
         tp_pair = [idmap[ev_actor["id"]], idmap[ev2["id"]]]
         ev_t_tp = event["type"] if event["type"] in ("collision", "near_miss", "miss") else "near_miss"
         expect = {"type": ev_t_tp, "actors": tp_pair, "time_s": round(t_third, 2),
@@ -361,8 +359,13 @@ def finish_expectations(ctx):
 
 def implant(ctx):
     """Run every implant step."""
+    classify(ctx)
+    ego_lane_changes(ctx)
     place_ego(ctx)
     add_synthetic_traffic(ctx)
-    plan_third_party(ctx)
+    if ctx.crosses_road:
+        plan_third_party(ctx)
+    elif ctx.case.third_party:
+        plan_pair(ctx)
     place_actors(ctx)
     finish_expectations(ctx)
