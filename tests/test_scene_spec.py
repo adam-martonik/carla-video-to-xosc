@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
+from agents.stages.stage1_perception import scene_spec
 
 
 class TestSpecAdditions(unittest.TestCase):

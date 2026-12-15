@@ -1,5 +1,5 @@
-"""Backward-compatible shim; canonical module is agents.stages.stage08_background.background."""
+"""Backward-compatible shim; canonical module is agents.stages.stage4_imprint.background."""
 import importlib as _importlib
 import sys as _sys
 
-_sys.modules[__name__] = _importlib.import_module("agents.stages.stage08_background.background")
+_sys.modules[__name__] = _importlib.import_module("agents.stages.stage4_imprint.background")

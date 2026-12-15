@@ -20,10 +20,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agents import scene_builder
-from agents.stages.stage04_actor_interpretation import stage04_camera_geom as camera_geom
-from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
-from agents.stages.stage04_actor_interpretation import track_visualizer
-from agents.stages.stage04_actor_interpretation import stage04_vehicle_tracks as vehicle_tracks
+from agents.stages.stage1_perception import camera_geom
+from agents.stages.stage1_perception import scene_spec
+from agents.stages.stage1_perception import track_visualizer
+from agents.stages.stage1_perception import vehicle_tracks
 
 CAM = camera_geom.Camera(960, 540, 480.0, 480.0, 230.0, 1.3)
 
@@ -226,7 +226,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
 
     def test_one_way_highway_never_promotes_cutin_to_crossing_and_preserves_crossroad_occluders(self):
         from agents import local_pipeline
-        from agents.stages.stage02_crash_analysis import stage02_vehicle_tracker as vehicle_tracker
+        from agents.stages.stage1_perception import vehicle_tracker
         # Regression 1 (Video 1): on a one-way straight highway, a car moving left-to-right with wide AR
         # must stay 'merging_from_left' (never 'crossing_from_left').
         obs_cut = [
@@ -403,7 +403,7 @@ class TestMultiVehicleTracking(unittest.TestCase):
         kt = plan["agents"][vid]["kinematic_track"]
         fork = plan["road"]["fork"]
         s_b = fork["s_b"]
-        from agents.stages.stage06_map.stage06_road_frame import RoadFrame
+        from agents.stages.stage3_map.road_frame import RoadFrame
         rf = RoadFrame(plan["road"]["centerline"])
         for row in kt:
             sx, dy = rf.to_sd(row[1], row[2])
@@ -415,8 +415,8 @@ class TestMultiVehicleTracking(unittest.TestCase):
 
     def test_straight_road_rejects_offroad_parking_lot_cars_and_ltap_timing_plus_gap_front_car(self):
         from agents import local_pipeline
-        from agents.stages.stage11_check_export import scenario_check
-        from agents.stages.stage02_crash_analysis import stage02_vehicle_tracker as vehicle_tracker
+        from agents.stages.stage5_simulation import scenario_check
+        from agents.stages.stage1_perception import vehicle_tracker
         # 1) Off-road parking lot cars (Video 2 r12/r32/r34 at d=+12..22 m) must NOT spawn in the grass
         spec, _ = scene_spec.normalize({
             "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},

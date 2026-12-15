@@ -1,5 +1,5 @@
 """
-Stage 10 (simulation): executes a motion plan (agents/motion_planner.py) in CARLA:
+Entry points of the CARLA runner (agents/stages/stage5_simulation): executes a motion plan (agents/motion_planner.py) in CARLA:
 
   net.xml -> OpenDRIVE map -> spawn actors from *_scene_obj.txt -> drive / walk them -> collision result
 
@@ -22,10 +22,10 @@ Package layout (formerly the single module agents/motion_runner.py; every name b
   cli          the command line (python -m agents.motion_runner)
 """
 # names the old module imported at top level (other modules and tests reach them as motion_runner.X)
-from agents.stages.stage10_simulation.stage10_intercept import CutInConfig, CutInController
-from agents.stages.stage10_simulation.stage10_road_frame import RoadFrame
-from agents.stages.stage10_simulation.stage10_vehicle_types import DASHCAM_MOUNTS, VEHICLE_BLUEPRINTS, resolve_carla_blueprint
-from agents.stages.stage11_check_export.xosc_export import TRAJ_SUFFIX, TrajectoryRecorder
+from agents.stages.stage5_simulation.intercept import CutInConfig, CutInController
+from agents.stages.stage5_simulation.road_frame import RoadFrame
+from agents.stages.stage5_simulation.vehicle_types import DASHCAM_MOUNTS, VEHICLE_BLUEPRINTS, resolve_carla_blueprint
+from agents.stages.stage5_simulation.xosc_export import TRAJ_SUFFIX, TrajectoryRecorder
 
 from agents.motion_runner.constants import (  # noqa: F401
     DT,

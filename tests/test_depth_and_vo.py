@@ -2,10 +2,10 @@
 import unittest
 import numpy as np
 
-from agents.stages.stage04_actor_interpretation import stage04_camera_geom as camera_geom
-from agents.stages.stage04_actor_interpretation import stage04_depth_geom as depth_geom
-from agents.stages.stage04_actor_interpretation import stage04_vehicle_signals as vehicle_signals
-from agents.stages.stage04_actor_interpretation import visual_odometry
+from agents.stages.stage1_perception import camera_geom
+from agents.stages.stage1_perception import depth_geom
+from agents.stages.stage1_perception import vehicle_signals
+from agents.stages.stage1_perception import visual_odometry
 
 
 class TestDepthAndVO(unittest.TestCase):
@@ -93,7 +93,7 @@ class TestDepthAndVO(unittest.TestCase):
         # Video 2 regression: stopped silver car ~10 m ahead of stopped ego has a brief depth spike
         # while the crossing car drives in front of it; apply_replay must STILL preserve it as b3!
         from agents import local_pipeline
-        from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
+        from agents.stages.stage1_perception import scene_spec
         spec, _ = scene_spec.normalize({
             "road": {"type": "straight", "lanes_per_direction": 2, "one_way": False},
             "ego": {"type": "car", "behavior": "stopped", "speed_kmh": 0.0, "lane": "left"},

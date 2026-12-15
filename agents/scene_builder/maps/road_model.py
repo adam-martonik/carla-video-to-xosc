@@ -1,5 +1,5 @@
-"""Backward-compatible shim; canonical module is agents.stages.stage06_map.road_model."""
+"""Backward-compatible shim; canonical module is agents.stages.stage4_imprint.map_road."""
 import importlib as _importlib
 import sys as _sys
 
-_sys.modules[__name__] = _importlib.import_module("agents.stages.stage06_map.road_model")
+_sys.modules[__name__] = _importlib.import_module("agents.stages.stage4_imprint.map_road")

@@ -16,15 +16,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agents import local_pipeline, scene_builder
-from agents.stages.stage04_actor_interpretation import stage04_camera_geom as camera_geom
-from agents.stages.stage01_video_analysis import hud_ocr
-from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
-from agents.stages.stage01_video_analysis import stage01_llm_backend as llm_backend
-from agents.stages.stage01_video_analysis import stage01_road_probes as road_probes
-from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
-from agents.stages.stage02_crash_analysis import stage02_vehicle_tracker as vehicle_tracker
-from agents.stages.stage04_actor_interpretation import stage04_vehicle_tracks as vehicle_tracks
-from agents.stages.stage01_video_analysis import stage01_video_events as video_events
+from agents.stages.stage1_perception import camera_geom
+from agents.stages.stage1_perception import hud_ocr
+from agents.stages.stage1_perception import lane_lines
+from agents.stages.stage1_perception import llm_backend
+from agents.stages.stage1_perception import road_probes
+from agents.stages.stage1_perception import scene_spec
+from agents.stages.stage1_perception import vehicle_tracker
+from agents.stages.stage1_perception import vehicle_tracks
+from agents.stages.stage1_perception import video_events
 
 
 class TestHudOcr(unittest.TestCase):
@@ -246,10 +246,10 @@ class TestVfrAndCrashLocator(unittest.TestCase):
         self.assertFalse(hw["road"]["one_way"])
 
         # 2) vehicle_lane_evidence with raw_tracks / decision mode must NEVER call VLM _detect_with_image
-        from agents.stages.stage03_road_interpretation import (
-            stage03_lane_lines as s3_lane_lines,
-            stage03_llm_backend as s3_llm_backend,
-            stage03_vehicle_tracker as s3_vehicle_tracker,
+        from agents.stages.stage1_perception import (
+            lane_lines as s3_lane_lines,
+            llm_backend as s3_llm_backend,
+            vehicle_tracker as s3_vehicle_tracker,
         )
         with mock.patch.object(s3_lane_lines, "road_bottom", return_value=(400, 540)), \
                 mock.patch.object(s3_lane_lines, "_video_crop", return_value=None), \
@@ -270,9 +270,9 @@ class TestVfrAndCrashLocator(unittest.TestCase):
             "ego_part": {"A": 0.35, "B": 0.35, "C": 0.15, "D": 0.10, "E": 0.04, "F": 0.01},
             "other_part": {"A": 0.20, "B": 0.30, "C": 0.20, "D": 0.15, "E": 0.10, "F": 0.05},
         }
-        from agents.stages.stage02_crash_analysis import (
-            stage02_llm_backend as s2_llm_backend,
-            stage02_video_events as s2_video_events,
+        from agents.stages.stage1_perception import (
+            llm_backend as s2_llm_backend,
+            video_events as s2_video_events,
         )
         with mock.patch.object(s2_llm_backend, "can_batch_decisions", return_value=True), \
                 mock.patch.object(s2_llm_backend, "decide", return_value=fake_ans), \
@@ -605,7 +605,7 @@ class TestQualitySpeedAndLtapFixes(unittest.TestCase):
         import numpy as np
         fake_frame = np.zeros((540, 960, 3), dtype=np.uint8)
         raw = {1: [{"t": 0.5, "box": [120.0, 260.0, 280.0, 380.0], "cls": 2, "conf": 0.9}]}
-        from agents.stages.stage03_road_interpretation import stage03_lane_lines as s3_lane_lines
+        from agents.stages.stage1_perception import lane_lines as s3_lane_lines
         with mock.patch.object(s3_lane_lines, "road_bottom", return_value=(420, 540)), \
                 mock.patch.object(s3_lane_lines, "_video_crop", return_value=None), \
                 mock.patch.object(s3_lane_lines, "_read", return_value=fake_frame), \

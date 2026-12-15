@@ -13,11 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agents import local_pipeline, motion_runner, scene_builder
-from agents.stages.stage04_actor_interpretation import stage04_bev_lanes as bev_lanes
-from agents.stages.stage04_actor_interpretation import stage04_camera_geom as camera_geom
-from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
-from agents.stages.stage04_actor_interpretation import stage04_vehicle_tracks as vehicle_tracks
-from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
+from agents.stages.stage1_perception import bev_lanes
+from agents.stages.stage1_perception import camera_geom
+from agents.stages.stage1_perception import scene_spec
+from agents.stages.stage1_perception import vehicle_tracks
+from agents.stages.stage3_map.road_frame import RoadFrame, lane_offset
 
 CAM = camera_geom.Camera(960, 540, 480.0, 480.0, 230.0, 1.3)
 
@@ -186,7 +186,7 @@ class TestPipelineScene(unittest.TestCase):
         self.assertEqual(len(checked["replay"]), 1)
 
     def test_lane_profile_from_the_map_in_metres(self):
-        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
+        from agents.stages.stage1_perception import lane_lines
         samples = []
         for s in range(0, 200, 2):
             nl = 4.0 if s < 100 else 2.0
@@ -259,7 +259,7 @@ if __name__ == "__main__":
 
 class TestDrivableMotion(unittest.TestCase):
     def test_speed_smoothing_drops_a_misread_value_and_keeps_acceleration_comfortable(self):
-        from agents.stages.stage11_check_export import stage11_traj_smoothing as ts
+        from agents.stages.stage5_simulation import traj_smoothing as ts
         t = [0.5 * i for i in range(14)]
         kmh = [80.5, 70.8, 70.8, 70.8, 66, 66, 66, 40.2, 62.7, 62.7, 59.5, 59.5, 59.5, 56.3]
         v = ts.smooth_speed_series(t, [x / 3.6 for x in kmh])
@@ -399,7 +399,7 @@ class TestReplayPathDensity(unittest.TestCase):
 
 class TestSceneFixes(unittest.TestCase):
     def test_split_branch_road_extends_past_incline_and_exports_to_xodr(self):
-        from agents.stages.stage10_simulation import stage10_map_builder as map_builder
+        from agents.stages.stage5_simulation import map_builder
         from test_lane_profile import LEFT_FLYOVER, base_spec, build
         spec = base_spec(LEFT_FLYOVER, lane_index=4)
         tmp, plan, agents, net = build(spec)
@@ -480,7 +480,7 @@ class TestSceneFixes(unittest.TestCase):
         self.assertIn("r31", plan["idmap"])
 
     def test_lane_profile_from_map_drops_short_leading_fov_blindspot_section(self):
-        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
+        from agents.stages.stage1_perception import lane_lines
         samples = []
         for s in range(0, 200, 2):
             nl = 0.0 if s < 16 else (3.0 if s < 105 else 2.0)
@@ -685,7 +685,7 @@ class TestMultiLaneCutInAndParts(unittest.TestCase):
         self.assertTrue(bev_lanes.seen_off_road(g, 20.0, 14.0))
 
     def test_lane_profile_anchors_ego_to_right_edge_and_collapses_prefork_staircase(self):
-        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
+        from agents.stages.stage1_perception import lane_lines
         samples = []
         for s in range(0, 200, 2):
             nl = 3.0 if s < 20 else (4.0 if s < 70 else (3.0 if s < 95 else 2.0))
@@ -743,7 +743,7 @@ class TestMultiLaneCutInAndParts(unittest.TestCase):
     def test_model_masks_does_not_return_stale_cache_on_reused_array_id(self):
         from unittest import mock
         import torch
-        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
+        from agents.stages.stage1_perception import lane_lines
         calls = [0]
 
         def fake_net(x):
@@ -890,7 +890,7 @@ class TestForkAndResilienceFixes(unittest.TestCase):
         self.assertEqual(nr, 0)
 
     def test_apply_fork_synthesizes_diverging_branch_even_from_constant_lane_profile(self):
-        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
+        from agents.stages.stage1_perception import lane_lines
         # BEV lane map saw constant 2 lanes, but 2 tracked cars physically diverge to the left from s=70 m
         samples = [{"t": float(s), "lanes_left": 1.0, "lanes_right": 0.0, "road_lanes": 2.0, "lane_w": 3.5,
                     "probs": lane_lines.count_probs(2.0)} for s in range(0, 180, 3)]
@@ -910,7 +910,7 @@ class TestForkAndResilienceFixes(unittest.TestCase):
 
     def test_yolo_no_download_guard_and_measure_scene_degrades_without_yolo(self):
         from unittest import mock
-        from agents.stages.stage01_video_analysis import stage01_lane_lines as lane_lines
+        from agents.stages.stage1_perception import lane_lines
         saved_m = vehicle_tracks._MODEL.pop("m", None)
         try:
             with mock.patch.dict(os.environ, {"AS_NO_DOWNLOAD": "1"}), \
@@ -926,11 +926,11 @@ class TestForkAndResilienceFixes(unittest.TestCase):
         lane_rows = [{"t": 0.5 * i, "vp": [480.0, 220.0], "ratio": 2.8} for i in range(20)]
         fake_samples = [{"t": float(s), "lanes_left": 1.0, "lanes_right": 0.0, "road_lanes": 2.0,
                          "probs": lane_lines.count_probs(2.0)} for s in range(0, 120, 5)]
-        from agents.stages.stage04_actor_interpretation import (
-            stage04_bev_lanes as s4_bev_lanes,
-            stage04_camera_geom as s4_camera_geom,
-            stage04_lane_lines as s4_lane_lines,
-            stage04_vehicle_tracks as s4_vehicle_tracks,
+        from agents.stages.stage1_perception import (
+            bev_lanes as s4_bev_lanes,
+            camera_geom as s4_camera_geom,
+            lane_lines as s4_lane_lines,
+            vehicle_tracks as s4_vehicle_tracks,
         )
         with mock.patch.object(s4_lane_lines, "road_bottom", return_value=(360, 540)), \
                 mock.patch.object(s4_camera_geom, "focal_from_dashes", return_value=(None, 0)), \

@@ -14,13 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agents import local_pipeline, motion_runner, scene_builder
-from agents.stages.stage10_simulation import stage10_intercept as intercept
-from agents.stages.stage10_simulation import stage10_map_builder as map_builder
-from agents.stages.stage11_check_export import scenario_check
-from agents.stages.stage11_check_export import scenario_variants
-from agents.stages.stage04_actor_interpretation import stage04_scene_spec as scene_spec
-from agents.stages.stage11_check_export import xosc_export
-from agents.stages.stage06_map.stage06_road_frame import RoadFrame, lane_offset
+from agents.stages.stage5_simulation import intercept
+from agents.stages.stage5_simulation import map_builder
+from agents.stages.stage5_simulation import scenario_check
+from agents.local_pipeline import scenario_variants
+from agents.stages.stage1_perception import scene_spec
+from agents.stages.stage5_simulation import xosc_export
+from agents.stages.stage3_map.road_frame import RoadFrame, lane_offset
 
 FIX = ROOT / "tests" / "fixtures"
 RESULTS = ROOT / "results"

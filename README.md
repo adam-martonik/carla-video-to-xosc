@@ -157,29 +157,23 @@ This project is **open-source** and licensed under the **MIT License**. See the 
 🚀 **Let’s build safer AV systems together!** 🚗💨  
 
 ## Pipeline stages
-The video -> scenario pipeline runs in 11 stages, each in its own folder under `agents/stages/` (with shared stage utilities in `agents/stages/common/` and backward-compatible entry points/shims in `agents/local_pipeline/`, `agents/scene_builder/`, and `agents/motion_runner/`):
+The video -> scenario pipeline runs in 5 stages, each in its own folder under `agents/stages/`. No stage imports another one: they hand over through files in the output folder, so each can be changed, replaced or run on its own (`python -m agents.stages.<stage> --out <folder>`). The file formats and how to use your own map are described in [agents/stages/README.md](agents/stages/README.md).
 
 | # | Stage | Folder |
 |---|---|---|
-| 1 | Video analysis (ego motion, tracking, crash moment, HUD speed, road probes) | `agents/stages/stage01_video_analysis/` |
-| 2 | Crash analysis (3D tracker, crash window, contact parts, vehicle types) | `agents/stages/stage02_crash_analysis/` |
-| 3 | Road interpretation (curve, lane profile, forks, environment) | `agents/stages/stage03_road_interpretation/` |
-| 4 | Actor interpretation -> scene spec | `agents/stages/stage04_actor_interpretation/` |
-| 5 | Corner case (what happens, independent of any map) -> `CornerCase` | `agents/stages/stage05_corner_case/` |
-| 6 | Map (road geometry + .net.xml); `GeneratedMap` today, any object with `build(ctx)` via `scene_builder.build(..., map_source=...)` | `agents/stages/stage06_map/` |
-| 7 | Implant the corner case onto the map (ego, actors, expectations); uses only `stage06_map/road_model.py` | `agents/stages/stage07_implant/` |
-| 8 | Background traffic (measured replay + 2D deconfliction) | `agents/stages/stage08_background/` |
-| 9 | Output (`_scene_obj.txt`, `_motion.json`, `_spec.json`) | `agents/stages/stage09_output/` |
-| 10 | Simulation in CARLA (`SimSession`: setup / simulate / finish) | `agents/stages/stage10_simulation/` |
-| 11 | Check & export | `agents/stages/stage11_check_export/` |
+| 1 | Perception: video -> scene description (tracking, crash moment and analysis, road, actors) | `agents/stages/stage1_perception/` |
+| 2 | Corner case: what happens, independent of any map; also the timing / road / weather variants of a description | `agents/stages/stage2_corner_case/` |
+| 3 | Map: the generated road (`.net.xml` + `_map.json`); replaceable by your own | `agents/stages/stage3_map/` |
+| 4 | Imprint: puts the corner case and the background traffic onto the map | `agents/stages/stage4_imprint/` |
+| 5 | Simulation in CARLA, check loop and OpenSCENARIO export | `agents/stages/stage5_simulation/` |
 
-`phase1()` (`agents/local_pipeline/phase1.py`) runs 1-4 and then `scene_builder.build()` (5-9); `phase2()` (`agents/stages/stage11_check_export/phase2.py`) runs 10-11.
+`agents/local_pipeline/` runs them in order: `phase1()` = 1-4, `phase2()` = 5. `agents/scene_builder/` (`build()` = 2-4) and `agents/motion_runner/` keep the old import paths.
 
 ## Movement stage (added)
 After the object layout and scene generation, `agents/motion_stage.py` adds what the public repo lacks: movement.
 1. `agents/motion_planner.py` asks the LLM for a JSON motion plan (mode, speed, path, start trigger per actor) -> `<scene>_motion.json`.
 2. `agents/map_builder.py` exports the SUMO net to OpenDRIVE (signals moved off the lanes) and loads it in CARLA.
-3. `agents/motion_runner/` (stage 10, simulation) spawns the actors from `<scene>_scene_obj.txt`, drives them along waypoint routes with a pure-pursuit
+3. `agents/motion_runner/` (stage 5, simulation) spawns the actors from `<scene>_scene_obj.txt`, drives them along waypoint routes with a pure-pursuit
    controller, walks pedestrians, records collisions -> `<scene>_motion_result.json`. The package is split by concern: `session.py`
    (`SimSession` with the phases `setup()` (connect, map, spawn at t = 0, followers, cameras), `simulate()` (the fixed-step loop) and
    `finish()` (results, final view); teardown always runs), `run.py` (`run_motion()`, same signature as before), `followers.py`
@@ -205,7 +199,7 @@ away from rest. `<scene>_motion_result.json` reports the peak acceleration of ea
 
 ## Road shape, traffic and contact checking (added)
 `python -m agents.local_pipeline <video> --out <folder>` builds the scene from the video without any hand editing:
-- `agents/local_pipeline/` is split by stage: `video_analysis.py` (1: ego motion, vehicle tracking, crash moment, HUD speed, road probes), `crash_analysis.py` (2: 3D tracker, crash window, contact parts, vehicle classification), `road_interpretation.py` (3: curve, lane profile, forks), `actor_interpretation.py` (4: measured scene, crash, replay -> spec), `phase1.py` (orchestrates 1-4, then `agents/scene_builder/` for 5-9), `phase2.py` (11: CARLA check & export), `captions.py`, `common.py`, `cli.py`. The package re-exports every name, so `from agents import local_pipeline` works as before.
+- `agents/local_pipeline/` is the orchestrator: `phase1.py` (stages 1-4), `phase2.py` (stage 5, straight-road fallback, variants, report), `scenario_variants.py`, `cli.py`. The package re-exports the stage functions, so `from agents import local_pipeline` works as before.
 - `agents/road_curve.py` measures the road bend from the ego yaw rate (optical flow of the far field + the speed overlay); the road is straight when the estimate is weak or the model's left/right answer disagrees. `agents/road_probes.py` reads vehicles per lane, the road edges (barrier / shoulder / open) and one-way vs two-way from the frames, and searches the crash moment coarse-to-fine.
 - `agents/scene_builder/` places everything in road coordinates (`agents/road_frame.py`), so lanes, traffic, the cutting car and the ego route follow the curve. Measured traffic is queued ahead (never in the crash corridor, at most 12 vehicles).
 - The cutting car is steered from live positions (`agents/intercept.py`) instead of a pre-computed path; after contact it stops steering and both cars brake. `agents/map_builder.py` adds a paved shoulder, `agents/motion_runner/barriers.py` puts barrier props on the edges.
@@ -218,7 +212,7 @@ away from rest. `<scene>_motion_result.json` reports the peak acceleration of ea
 - **Dashcam & first-person view on colliding vehicles (`--dashcam`)**: `python -m agents.local_pipeline <video> --out <folder> --dashcam` (or `--camera dashcam|dashcam_all|both`) mounts windshield dashcam sensors on the actual colliding vehicle(s) (`<scene>_dashcam_<vid>.mp4`) rather than on a third-party bystander camera car, places the live CARLA spectator viewport in first-person perspective on the primary colliding vehicle, and calibrates mount height per vehicle class (`car`, `suv`, `van`, `truck`, `motorcycle`). Use `--dashcam-mode primary` for only the primary colliding vehicle, and `--ego-on-collider` to export that vehicle as OpenSCENARIO `hero`.
 - **Timing variations (`--timing-variants`, `--crashing-only`)**: generate multiple scenarios from a single video/spec with shifted/speed-scaled collisions (`earlier_collision`, `later_collision`, `fast_collision`, `slow_collision`, `much_earlier_collision`, `much_later_collision`), timing-shifted non-collisions (`near_miss_early`, `near_miss_late`, `miss_early`, `miss_late`, or custom `dt:+1.5` / `shift:-1.0`), or without the aggressor car (`no_aggressor`). Pass `--crashing-only` (alias `--crash-only`) to generate **only crashing scenarios** when changing timings.
 - **Road-design & weather/time variations (`--road-variants`, `--vary-weather`, `--weather-variants`)**: transfer the same corner case onto different road designs (`original`, `straight_2lane_twoway`, `straight_3lane_highway`, `wide_4lane_highway`, `curve_left`, `curve_right`, `s_curve`, `lane_drop`, `highway_fork`, `crossroad_1lane`, `crossroad_2lane`, `crossroad_3lane`). Add `--vary-weather` to automatically assign distinct weather & time-of-day (`day_rain`, `dusk_cloudy`, `night_clear`, `day_fog`, `night_rain`, `dawn_fog`, `day_storm`, ...) per changed map with automatic vehicle headlights, or `--weather-variants` for explicit control.
-- **Combined road + timing + weather generation**: pass `--road-variants`, `--timing-variants`, and `--vary-weather`/`--weather-variants` together (`--variant-combine product` or `zip`). Variants are grouped by road design so CARLA reuses the loaded OpenDRIVE map across timing and weather variants on the same road. Standalone from an existing spec: `python -m agents.scenario_variants --spec <spec.json> --out <folder> --road-variants 3 --timing-variants 4 --crashing-only --vary-weather --dashcam --sim`.
+- **Combined road + timing + weather generation**: pass `--road-variants`, `--timing-variants`, and `--vary-weather`/`--weather-variants` together (`--variant-combine product` or `zip`). Variants are grouped by road design so CARLA reuses the loaded OpenDRIVE map across timing and weather variants on the same road. Standalone from an existing spec: `python -m agents.local_pipeline.scenario_variants --spec <spec.json> --out <folder> --road-variants 3 --timing-variants 4 --crashing-only --vary-weather --dashcam --sim`.
 
 ## Smart-car sensors (Tesla cameras + 360° LiDAR) & controllable training interface (added)
 - **Smart-car perception suite (`--sensors`, `--save-sensors`)** (`agents/sensor_suite.py`): mount a calibrated smart-car sensor rig onto the subject/colliding vehicle (automatically scales mount positions across cars, SUVs, vans, trucks, and motorcycles, and spawns a `vehicle.tesla.model3` when available for Tesla presets):

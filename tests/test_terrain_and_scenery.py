@@ -4,9 +4,9 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from agents.stages.stage01_video_analysis import hud_ocr
-from agents.stages.stage10_simulation import stage10_map_builder as map_builder
-from agents.stages.stage10_simulation import stage10_scenery_builder as scenery_builder
+from agents.stages.stage1_perception import hud_ocr
+from agents.stages.stage5_simulation import map_builder
+from agents.stages.stage5_simulation import scenery_builder
 
 
 class TestTerrainAndScenery(unittest.TestCase):

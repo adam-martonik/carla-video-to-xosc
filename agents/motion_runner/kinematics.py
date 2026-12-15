@@ -1,5 +1,5 @@
-"""Backward-compatible shim; canonical module is agents.stages.stage10_simulation.kinematics."""
+"""Backward-compatible shim; canonical module is agents.stages.stage5_simulation.kinematics."""
 import importlib as _importlib
 import sys as _sys
 
-_sys.modules[__name__] = _importlib.import_module("agents.stages.stage10_simulation.kinematics")
+_sys.modules[__name__] = _importlib.import_module("agents.stages.stage5_simulation.kinematics")

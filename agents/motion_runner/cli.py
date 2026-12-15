@@ -1,5 +1,5 @@
-"""Backward-compatible shim; canonical module is agents.stages.stage10_simulation.cli."""
+"""Backward-compatible shim; canonical module is agents.stages.stage5_simulation.cli."""
 import importlib as _importlib
 import sys as _sys
 
-_sys.modules[__name__] = _importlib.import_module("agents.stages.stage10_simulation.cli")
+_sys.modules[__name__] = _importlib.import_module("agents.stages.stage5_simulation.cli")
