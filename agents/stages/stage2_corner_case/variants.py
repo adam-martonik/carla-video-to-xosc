@@ -828,6 +828,7 @@ WEATHER_PRESETS = {
     "day_rain":    {"label": "Daytime rain & wet road",     "time_of_day": "day",   "weather": "rain"},
     "day_fog":     {"label": "Dense daytime fog",           "time_of_day": "day",   "weather": "fog"},
     "day_storm":   {"label": "Heavy rainstorm & slick road", "time_of_day": "day",  "weather": "storm"},
+    "day_snow":    {"label": "Snowfall & slippery road",    "time_of_day": "day",   "weather": "snow"},
     "dawn_fog":    {"label": "Early dawn low sun & mist",   "time_of_day": "dawn",  "weather": "fog"},
     "dusk_clear":  {"label": "Sunset golden hour",          "time_of_day": "dusk",  "weather": "clear"},
     "dusk_cloudy": {"label": "Overcast dusk twilight",      "time_of_day": "dusk",  "weather": "cloudy"},
@@ -851,6 +852,7 @@ DEFAULT_WEATHER_ORDER = (
     "dusk_clear",
     "day_cloudy",
     "day_clear",
+    "day_snow",
 )
 
 

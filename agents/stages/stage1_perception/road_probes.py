@@ -623,60 +623,68 @@ def branch_probe_batched(video, t, duration, n=5, width=768):
         return None, None
 
 
-def estimate_environment(video, duration, n=4):
-    """Fast OpenCV estimate of {'time_of_day': day|dusk|night, 'weather': clear|cloudy|fog} from sky/road statistics."""
-    default = {"time_of_day": "day", "weather": "clear"}
+ENVIRONMENT_QUESTIONS = {
+    "time_of_day": {
+        "type": "choice",
+        "instructions": "What time of day is it? Judge by the sky and by whether street lights and headlights are needed to see the road, "
+                        "not by how dark the picture is.",
+        "criteria": {
+            "A": "daytime, also under a dark overcast sky or in heavy rain or snow",
+            "B": "dusk or dawn: the sun is at or just below the horizon",
+            "C": "night: the sky is black",
+        },
+    },
+    "weather": {
+        "type": "choice",
+        "instructions": "What is the weather?",
+        "criteria": {
+            "A": "clear or partly cloudy sky, nothing is falling",
+            "B": "overcast sky, nothing is falling",
+            "C": "light or moderate rain (drops on the windshield, spray behind vehicles)",
+            "D": "heavy rain or a thunderstorm that limits the view",
+            "E": "snow is falling",
+            "F": "fog or mist that hides the road in the distance",
+        },
+    },
+    "road_surface": {
+        "type": "choice",
+        "instructions": "What is the surface of the road ahead like?",
+        "criteria": {
+            "A": "dry",
+            "B": "wet: it shines, reflects lights or has puddles",
+            "C": "covered with snow or slush, at least in part",
+        },
+    },
+}
+ENVIRONMENT_KEYS = {
+    "time_of_day": {"A": "day", "B": "dusk", "C": "night"},          # one frame does not tell dawn from dusk
+    "weather": {"A": "clear", "B": "cloudy", "C": "rain", "D": "storm", "E": "snow", "F": "fog"},
+    "road_surface": {"A": "dry", "B": "wet", "C": "snow"},
+}
+
+
+def estimate_environment(video, duration, n=3, log_fn=print):
+    """{'time_of_day', 'weather', 'road_surface'} as the vision model sees them in `n` frames spread over the drive.
+    What the model cannot tell is "unknown"; after an error all three are."""
+    out = {k: "unknown" for k in ENVIRONMENT_QUESTIONS}
     try:
-        import cv2
-        import numpy as np
-        times = _times(max(float(duration), 0.5), n, t0=0.2, t1=max(float(duration) - 0.2, 0.4))
-        raws = video_events.grab_frames(video, times, width=320)
-        if not raws:
-            return default
-        med_vs, sky_vs, sky_ss, sky_brs, road_stds = [], [], [], [], []
-        for raw in raws:
-            arr = np.frombuffer(raw, np.uint8)
-            im = cv2.imdecode(arr, cv2.IMREAD_COLOR) if arr.size else None
-            if im is None or im.size == 0:
+        acc = {q: {k: 0.0 for k in names} for q, names in ENVIRONMENT_KEYS.items()}
+        used = 0
+        for t in _times(max(float(duration), 0.5), n):
+            fr = video_events.grab_frames(video, [t], width=640)
+            if not fr:
                 continue
-            g = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
-            rs = np.where(g.mean(axis=1) > 15)[0]
-            y0, y1 = (int(rs[0]), int(rs[-1]) + 1) if rs.size > 20 else (0, g.shape[0])
-            act = im[y0:y1, :]
-            ah = act.shape[0]
-            if ah < 20:
-                continue
-            hsv = cv2.cvtColor(act, cv2.COLOR_BGR2HSV)
-            med_vs.append(float(np.median(hsv[..., 2])))
-            sky_bgr = act[:max(int(0.35 * ah), 4), :]
-            sky_hsv = hsv[:max(int(0.35 * ah), 4), :]
-            sky_vs.append(float(np.median(sky_hsv[..., 2])))
-            sky_ss.append(float(np.median(sky_hsv[..., 1])))
-            sky_brs.append(float(np.mean(sky_bgr[..., 0].astype(np.float32) - sky_bgr[..., 2].astype(np.float32))))
-            road_g = cv2.cvtColor(act[int(0.50 * ah):int(0.85 * ah), :], cv2.COLOR_BGR2GRAY)
-            if road_g.size:
-                road_stds.append(float(np.std(road_g)))
-        if not med_vs:
-            return default
-        med_v = float(np.median(med_vs))
-        sky_v = float(np.median(sky_vs))
-        sky_s = float(np.median(sky_ss))
-        sky_br = float(np.median(sky_brs))
-        road_std = float(np.median(road_stds)) if road_stds else 40.0
-        if med_v < 58.0 and sky_v < 75.0:
-            tod = "night"
-        elif med_v < 95.0 and sky_v < 125.0:
-            tod = "dusk"
-        else:
-            tod = "day"
-        if tod == "night":
-            weather = "clear"
-        elif sky_br > 12.0 and sky_s > 35.0:
-            weather = "clear"
-        elif road_std < 18.0 and sky_s < 25.0 and sky_v > 140.0:
-            weather = "fog"
-        else:
-            weather = "cloudy"
-        return {"time_of_day": tod, "weather": weather}
-    except Exception:
-        return default
+            ans = llm_backend.decide(ENVIRONMENT_QUESTIONS, images=fr, state="A front dashcam frame from the ego vehicle (the camera car).")
+            for q, probs in acc.items():
+                for k in probs:
+                    probs[k] += float(ans[q][k])
+            used += 1
+        if not used:
+            raise RuntimeError("no frames could be read")
+        for q, probs in acc.items():
+            best = max(probs, key=probs.get)
+            if probs[best] / used >= MIN_CHOICE_PROB:
+                out[q] = ENVIRONMENT_KEYS[q][best]
+    except Exception as e:
+        log_fn("environment unknown: %s" % e)
+    return out

@@ -281,6 +281,33 @@ class TestKinematicAndCleanup(unittest.TestCase):
         self.assertGreater(day_cloudy["cloudiness"], 70.0)
         self.assertLess(night["sun_altitude_angle"], 0.0)
 
+    def test_weather_for_takes_the_water_on_the_road_from_the_road_surface(self):
+        def w(weather, surface):
+            return motion_runner.weather_for({"time_of_day": "day", "weather": weather, "road_surface": surface})
+        wet = w("clear", "wet")                                          # after the rain
+        self.assertGreater(wet["wetness"], 50.0)
+        self.assertEqual((wet["precipitation"], wet["cloudiness"]), (0.0, w("clear", "dry")["cloudiness"]))
+        self.assertEqual(w("cloudy", "dry")["wetness"], 0.0)
+        self.assertEqual(w("storm", "wet"), w("storm", "unknown"))       # never less water than the rain brings
+        self.assertEqual(w("rain", "unknown"), motion_runner.weather_for({"time_of_day": "day", "weather": "rain"}))
+
+    def test_weather_for_snow_has_no_rain(self):
+        snow = motion_runner.weather_for({"time_of_day": "day", "weather": "snow", "road_surface": "snow"})
+        self.assertEqual((snow["precipitation"], snow["precipitation_deposits"]), (0.0, 0.0))
+        self.assertGreater(snow["cloudiness"], 80.0)
+        self.assertGreater(snow["fog_density"], 0.0)
+        self.assertIn("low_beam", motion_runner.vehicle_lights_for({"time_of_day": "day", "weather": "snow"}))
+
+    def test_weather_for_unknown_is_a_clear_day_without_headlights(self):
+        unknown = {"time_of_day": "unknown", "weather": "unknown", "road_surface": "unknown"}
+        self.assertEqual(motion_runner.weather_for(unknown), motion_runner.weather_for({"time_of_day": "day", "weather": "clear"}))
+        self.assertEqual(motion_runner.vehicle_lights_for(unknown), ())
+
+    def test_weather_for_sun_direction_does_not_overrule_the_weather(self):
+        env = {"time_of_day": "day", "sun_direction": "overcast_night"}
+        self.assertLess(motion_runner.weather_for({**env, "weather": "clear"})["cloudiness"], 30.0)
+        self.assertGreater(motion_runner.weather_for({**env, "weather": "unknown"})["cloudiness"], 70.0)
+
 
 if __name__ == "__main__":
     unittest.main()

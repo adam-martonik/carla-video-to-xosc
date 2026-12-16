@@ -31,7 +31,8 @@ EDGES = ("barrier", "shoulder", "open")
 BARRIER_STYLES = ("jersey", "guardrail", "none")
 TRAFFIC_LANES = ("ego_lane_ahead", "left_lane", "right_lane", "oncoming")
 TIME_OF_DAY = ("day", "dawn", "dusk", "night")
-WEATHERS = ("clear", "cloudy", "rain", "storm", "fog")
+WEATHERS = ("clear", "cloudy", "rain", "storm", "snow", "fog")
+ROAD_SURFACES = ("dry", "wet", "snow")
 MAX_TRAFFIC = 12
 MAX_LANES = 12
 
@@ -455,8 +456,9 @@ def normalize(obj):
     env = obj.get("environment")
     if isinstance(env, dict):
         spec["environment"] = {
-            "time_of_day": _pick(env.get("time_of_day"), TIME_OF_DAY, "day"),
-            "weather": _pick(env.get("weather"), WEATHERS, "clear"),
+            "time_of_day": _pick(env.get("time_of_day"), TIME_OF_DAY, "unknown"),
+            "weather": _pick(env.get("weather"), WEATHERS, "unknown"),
+            "road_surface": _pick(env.get("road_surface"), ROAD_SURFACES, "unknown"),
         }
         if env.get("sun_direction"):
             spec["environment"]["sun_direction"] = str(env["sun_direction"])[:24]

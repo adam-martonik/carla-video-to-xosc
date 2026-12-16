@@ -228,7 +228,7 @@ def start_model(st):
     if not llm_backend.ensure_server():
         st.degraded = "the local model could not be started (is A:\\llm complete?): fallback scene"
         log(st.degraded)
-        st.spec, _ = scene_spec.normalize({})
+        st.spec, _ = scene_spec.normalize({"environment": {}})         # all of it "unknown"
         return False
     mode_tag = "vllm-d3 /v1/systemone" if llm_backend.is_decision_mode() else "Qwen chat fallback"
     log("local model ready (%s)" % mode_tag)

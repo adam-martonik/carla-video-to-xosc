@@ -55,7 +55,7 @@ def main():
     ap.add_argument("--vary-weather", action="store_true",
                     help="when changing maps/roads, automatically vary weather and time-of-day (with vehicle headlights at night/rain/fog)")
     ap.add_argument("--weather-variants", default=None,
-                    help="explicit weather/time presets: count (e.g. 4), 'all', or comma-separated presets (original,day_rain,dusk_cloudy,night_clear,day_fog,night_rain,dawn_fog,day_storm,... or <time>:<weather>)")
+                    help="explicit weather/time presets: count (e.g. 4), 'all', or comma-separated presets (original,day_rain,dusk_cloudy,night_clear,day_fog,night_rain,dawn_fog,day_storm,day_snow,... or <time>:<weather>)")
     ap.add_argument("--variant-combine", choices=("product", "zip"), default="product",
                     help="combine road, timing, and explicit weather variants as Cartesian 'product' (default) or 1-to-1 'zip'")
     a = ap.parse_args()

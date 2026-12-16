@@ -85,6 +85,16 @@ class TestSchema(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             xosc_writer.write_openscenario_xosc(sc, Path(tmp) / "n.xosc", xsd_path=XSD)
 
+    def test_environment_validates_and_sets_friction(self):
+        for weather, surface, precipitation, friction in (("snow", "snow", "snow", 0.4), ("clear", "wet", "dry", 0.7), ("storm", "wet", "rain", 0.6),
+                                                          ("rain", "unknown", "rain", 0.7), ("unknown", "unknown", "dry", 1.0)):
+            with self.subTest(weather=weather, surface=surface), tempfile.TemporaryDirectory() as tmp:
+                env = {"time_of_day": "day", "weather": weather, "road_surface": surface}
+                out = xosc_writer.write_openscenario_xosc(scenario(environment=env), Path(tmp) / "w.xosc", xsd_path=XSD)
+                root = ET.parse(out).getroot()
+                self.assertEqual(root.find(".//Precipitation").get("precipitationType"), precipitation)
+                self.assertEqual(float(root.find(".//RoadCondition").get("frictionScaleFactor")), friction)
+
     def test_invalid_file_is_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "bad.xosc"

@@ -67,6 +67,22 @@ ego road**. If the ego car takes a ramp on the right, the highway is the `left` 
 
 Descriptions from before this form existed (`"type": "crossroad"`) are converted when they are read.
 
+## The weather in `_spec.json`
+
+`environment` is what the vision model sees in 3 frames of the drive. Each value is `unknown` when the model cannot tell, and all of them are
+after an error.
+
+| Key | Values |
+|---|---|
+| `time_of_day` | `day`, `dusk`, `night` (`dawn` only by hand: stage 1 calls both twilights `dusk`) |
+| `weather` | what is in the air: `clear`, `cloudy`, `rain`, `storm`, `snow`, `fog` |
+| `road_surface` | `dry`, `wet`, `snow`; independent of `weather`, so a road can be wet after the rain |
+| `sun_direction` | optional: `high_noon`, `front_low`, `side`, `overcast_night` |
+
+Stage 5 turns this into CARLA's weather parameters (`environment.py`): sun height from `time_of_day` and `sun_direction`; clouds, rain and fog
+from `weather`; wetness and puddles from `road_surface`. `unknown` is simulated as a clear day. CARLA has no snow: it is shown as an overcast,
+hazy day without rain. The `.xosc` does say `snow`, with a lower road friction.
+
 ## `_case.json`: what happens, independent of any map
 
 `version` (2), `spec` (the scene description), `event_actor_id` / `event_actor2_id` (ids in `spec.actors`, or null), `third_party`

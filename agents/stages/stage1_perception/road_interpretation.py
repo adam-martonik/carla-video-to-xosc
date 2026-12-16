@@ -778,14 +778,14 @@ def add_lane_profile(spec, video, duration, t_crash=None, samples=None, step=0.5
 # ----------------------------------------------------------------------------------------- phase 1 stage steps
 
 def estimate_environment(st):
-    """Time of day, weather and sun direction from the frames."""
+    """Time of day, weather, road surface and sun direction from the frames."""
     from agents.stages.stage1_perception import road_probes
-    env_est = road_probes.estimate_environment(st.video, st.dur)
-    if env_est:
-        if isinstance(st.summary, dict) and st.summary.get("sun_direction"):
-            env_est["sun_direction"] = st.summary["sun_direction"]
-        st.spec["environment"] = env_est
-        st.spec.setdefault("notes", []).append("environment from frames: %s, %s" % (env_est["time_of_day"], env_est["weather"]))
+    env_est = road_probes.estimate_environment(st.video, st.dur, log_fn=log)
+    st.spec.setdefault("notes", []).append("environment from frames: time of day %s, weather %s, road surface %s" % (
+        env_est["time_of_day"], env_est["weather"], env_est["road_surface"]))
+    if isinstance(st.summary, dict) and st.summary.get("sun_direction"):
+        env_est["sun_direction"] = st.summary["sun_direction"]
+    st.spec["environment"] = env_est
 
 
 def fit_curve(st):

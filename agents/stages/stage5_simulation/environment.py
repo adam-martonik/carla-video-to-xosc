@@ -1,33 +1,45 @@
-"""Weather and vehicle light state derived from the plan's environment block.
+"""Weather and vehicle light state derived from the plan's environment block."""
 
-Moved verbatim from the former agents/motion_runner.py."""
+# road_surface -> (wetness, puddles), in percent
+SURFACE_WATER = {"dry": (0.0, 0.0), "wet": (70.0, 30.0), "snow": (30.0, 0.0)}
 
 
 def weather_for(env):
-    """Map spec['environment'] ({'time_of_day', 'weather'}) to CARLA WeatherParameters keyword dict."""
+    """Map spec['environment'] ({'time_of_day', 'weather', 'road_surface'}) to CARLA WeatherParameters keyword dict.
+
+    The sun height comes from the time of day, clouds, rain and fog from the weather, and the water on the road from the road
+    surface (from the weather when the surface is not known). "unknown" is simulated as a clear day.
+    CARLA has no snow: it is shown as an overcast, hazy day without rain."""
     env = env if isinstance(env, dict) else {}
     tod = str(env.get("time_of_day", "day")).lower()
     w = str(env.get("weather", "clear")).lower()
     sun_alt = {"day": 45.0, "dawn": 6.0, "dusk": 8.0, "night": -15.0}.get(tod, 45.0)
     sun_az = {"dawn": 75.0, "dusk": 270.0}.get(tod, 180.0)
     sun_dir = str(env.get("sun_direction", "") or "").strip().lower()
-    if tod == "day":
+    if tod in ("day", "unknown"):
         if sun_dir == "high_noon":
             sun_alt, sun_az = 62.0, 175.0
         elif sun_dir == "front_low":
             sun_alt, sun_az = 18.0, 180.0
         elif sun_dir == "side":
             sun_alt, sun_az = 34.0, 115.0
-        elif sun_dir == "overcast_night" and w == "clear":
+        elif sun_dir == "overcast_night" and w == "unknown":
             w = "cloudy"
     presets = {
         "clear":  {"cloudiness": 15.0, "precipitation": 0.0, "precipitation_deposits": 0.0, "fog_density": 0.0, "fog_distance": 100.0, "wetness": 0.0, "wind_intensity": 10.0},
         "cloudy": {"cloudiness": 85.0, "precipitation": 0.0, "precipitation_deposits": 0.0, "fog_density": 5.0, "fog_distance": 75.0, "wetness": 10.0, "wind_intensity": 20.0},
         "rain":   {"cloudiness": 90.0, "precipitation": 60.0, "precipitation_deposits": 40.0, "fog_density": 10.0, "fog_distance": 50.0, "wetness": 70.0, "wind_intensity": 35.0},
         "storm":  {"cloudiness": 98.0, "precipitation": 88.0, "precipitation_deposits": 75.0, "fog_density": 18.0, "fog_distance": 35.0, "wetness": 95.0, "wind_intensity": 65.0},
+        "snow":   {"cloudiness": 95.0, "precipitation": 0.0, "precipitation_deposits": 0.0, "fog_density": 20.0, "fog_distance": 40.0, "wetness": 30.0, "wind_intensity": 20.0},
         "fog":    {"cloudiness": 70.0, "precipitation": 0.0, "precipitation_deposits": 0.0, "fog_density": 45.0, "fog_distance": 18.0, "wetness": 15.0, "wind_intensity": 10.0},
     }
     out = dict(presets.get(w, presets["clear"]))
+    surface = str(env.get("road_surface", "unknown")).lower()
+    if surface in SURFACE_WATER:
+        wetness, puddles = SURFACE_WATER[surface]
+        if surface == "wet":                                     # heavy rain leaves more water than that
+            wetness, puddles = max(wetness, out["wetness"]), max(puddles, out["precipitation_deposits"])
+        out["wetness"], out["precipitation_deposits"] = wetness, puddles
     out["sun_altitude_angle"] = sun_alt
     out["sun_azimuth_angle"] = sun_az
     return out
@@ -39,7 +51,7 @@ def vehicle_lights_for(env):
     tod = str(env.get("time_of_day", "day")).lower()
     w = str(env.get("weather", "clear")).lower()
     flags = []
-    if tod in ("night", "dusk", "dawn") or w in ("rain", "storm", "fog"):
+    if tod in ("night", "dusk", "dawn") or w in ("rain", "storm", "snow", "fog"):
         flags.extend(("position", "low_beam"))
     if w in ("fog", "storm"):
         flags.append("fog")

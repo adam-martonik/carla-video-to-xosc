@@ -515,23 +515,60 @@ class TestPipelineHelpers(unittest.TestCase):
         self.assertEqual(out["traffic"]["left_lane"], 5)
         self.assertEqual(out["traffic"]["oncoming"], 1)
 
-    def test_estimate_environment_classifies_clear_cloudy_and_night(self):
-        import cv2, numpy as np
-        def encode(bgr):
-            return [cv2.imencode(".jpg", bgr)[1].tobytes()]
-        # Clear sunny: blue sky on top (B=220,G=160,R=80), road below
-        sunny = np.full((120, 160, 3), (120, 125, 130), dtype=np.uint8)
-        sunny[:45] = (220, 160, 80)
-        cloudy = np.full((120, 160, 3), (110, 110, 110), dtype=np.uint8)
-        cloudy[:45] = (185, 185, 185)
-        cloudy[60:, ::2] = (60, 60, 60)
-        night = np.full((120, 160, 3), (20, 20, 25), dtype=np.uint8)
-        with mock.patch.object(road_probes.video_events, "grab_frames", return_value=encode(sunny)):
-            self.assertEqual(road_probes.estimate_environment("v.mp4", 10.0), {"time_of_day": "day", "weather": "clear"})
-        with mock.patch.object(road_probes.video_events, "grab_frames", return_value=encode(cloudy)):
-            self.assertEqual(road_probes.estimate_environment("v.mp4", 10.0), {"time_of_day": "day", "weather": "cloudy"})
-        with mock.patch.object(road_probes.video_events, "grab_frames", return_value=encode(night)):
-            self.assertEqual(road_probes.estimate_environment("v.mp4", 10.0), {"time_of_day": "night", "weather": "clear"})
+    def _environment(self, answers):
+        """estimate_environment() with one model answer per frame, each {question: {letter: probability}} or an exception."""
+        grab = mock.Mock(return_value=[b"jpg"])
+        decide = mock.Mock(side_effect=answers)
+        with mock.patch.object(road_probes.video_events, "grab_frames", grab), mock.patch.object(road_probes.llm_backend, "decide", decide):
+            self.logged = []
+            return road_probes.estimate_environment("v.mp4", 12.0, log_fn=self.logged.append), grab, decide
+
+    @staticmethod
+    def _env_answer(tod, weather, surface, p=0.9):
+        out = {}
+        for q, pick in (("time_of_day", tod), ("weather", weather), ("road_surface", surface)):
+            names = road_probes.ENVIRONMENT_KEYS[q]
+            out[q] = {k: p if v == pick else (1.0 - p) / (len(names) - 1) for k, v in names.items()}
+        return out
+
+    def test_environment_asks_the_model_about_three_frames(self):
+        env, grab, decide = self._environment([self._env_answer("day", "snow", "snow")] * 3)
+        self.assertEqual(env, {"time_of_day": "day", "weather": "snow", "road_surface": "snow"})
+        self.assertEqual([c.args[1] for c in grab.call_args_list], [[2.0], [6.0], [10.0]])
+        self.assertEqual(decide.call_count, 3)
+        self.assertEqual(self.logged, [])
+
+    def test_environment_options_match_the_scene_description(self):
+        for q, allowed in (("time_of_day", scene_spec.TIME_OF_DAY), ("weather", scene_spec.WEATHERS), ("road_surface", scene_spec.ROAD_SURFACES)):
+            self.assertEqual(set(road_probes.ENVIRONMENT_QUESTIONS[q]["criteria"]), set(road_probes.ENVIRONMENT_KEYS[q]))
+            self.assertLessEqual(set(road_probes.ENVIRONMENT_KEYS[q].values()), set(allowed))
+
+    def test_environment_one_odd_frame_is_outvoted(self):
+        day = self._env_answer("day", "rain", "wet")
+        env, _, _ = self._environment([day, self._env_answer("dusk", "cloudy", "dry"), day])
+        self.assertEqual(env, {"time_of_day": "day", "weather": "rain", "road_surface": "wet"})
+
+    def test_environment_is_unknown_where_the_model_cannot_tell(self):
+        ans = self._env_answer("day", "cloudy", "dry")
+        ans["road_surface"] = {k: 1.0 / 3 for k in "ABC"}                # what decide() returns without a usable answer
+        env, _, _ = self._environment([ans] * 3)
+        self.assertEqual(env, {"time_of_day": "day", "weather": "cloudy", "road_surface": "unknown"})
+
+    def test_environment_is_unknown_after_an_error_and_says_why(self):
+        unknown = {"time_of_day": "unknown", "weather": "unknown", "road_surface": "unknown"}
+        env, _, _ = self._environment([self._env_answer("day", "clear", "dry"), RuntimeError("server gone")])
+        self.assertEqual(env, unknown)
+        self.assertIn("server gone", self.logged[0])
+        with mock.patch.object(road_probes.video_events, "grab_frames", return_value=[]):
+            self.assertEqual(road_probes.estimate_environment("v.mp4", 12.0, log_fn=lambda m: None), unknown)
+
+    def test_environment_is_unknown_when_the_model_does_not_start(self):
+        from agents.stages.stage1_perception import llm_backend, video_analysis
+        from agents.stages.stage1_perception.run import Phase1State
+        st = Phase1State("v.mp4", "out")
+        with mock.patch.object(llm_backend, "ensure_server", return_value=False):
+            self.assertFalse(video_analysis.start_model(st))
+        self.assertEqual(st.spec["environment"], {"time_of_day": "unknown", "weather": "unknown", "road_surface": "unknown"})
 
     def test_llm_backend_selective_thinking_payloads_and_parsers(self):
         from agents.stages.stage1_perception import llm_backend

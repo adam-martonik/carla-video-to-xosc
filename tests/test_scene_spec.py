@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agents.stages.stage1_perception import scene_spec
+from agents.stages.stage2_corner_case import scene_spec as corner_case_spec
 
 
 class TestSpecAdditions(unittest.TestCase):
@@ -45,6 +46,14 @@ class TestSpecAdditions(unittest.TestCase):
         self.assertIsNone(spec["road"]["centerline"])
         spec, _ = scene_spec.normalize({"road": {"centerline": [[0, 0], [100, 5], [200, 20]]}})
         self.assertEqual(spec["road"]["centerline"], [[0.0, 0.0], [100.0, 5.0], [200.0, 20.0]])
+
+    def test_environment_in_both_copies(self):
+        for mod in (scene_spec, corner_case_spec):
+            env = {"time_of_day": "day", "weather": "snow", "road_surface": "wet"}
+            self.assertEqual(mod.normalize({"environment": env})[0]["environment"], env)
+            spec, _ = mod.normalize({"environment": {"weather": "hail", "time_of_day": "unknown"}})
+            self.assertEqual(spec["environment"], {"time_of_day": "unknown", "weather": "unknown", "road_surface": "unknown"})
+            self.assertNotIn("environment", mod.normalize({})[0])
 
     def test_new_fields_survive_a_second_normalize(self):
         spec, _ = scene_spec.normalize({"road": {"edge_right": "barrier", "centerline": [[0, 0], [100, 5]], "curve_note": "x"},
