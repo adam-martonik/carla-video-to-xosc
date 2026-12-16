@@ -202,6 +202,15 @@ def turns_at(path):
     return hit[0] if hit else None
 
 
+def leaves_at(path, before_m=20.0):
+    """When the ego car comes so close to that bend that the picture shows the lines of the other road, or None."""
+    t = turns_at(path)
+    if t is None:
+        return None
+    s = next(p[1] for p in path if p[0] >= t)
+    return next(p[0] for p in path if p[1] >= s - before_m)
+
+
 def asked_at(path):
     """Times (s) at which to look for roads that leave a possible roundabout; [] when the path has no such bend."""
     hit = _long_bend(path)

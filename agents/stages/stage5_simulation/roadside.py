@@ -104,6 +104,33 @@ def _close(sec):
     ET.SubElement(lane, "roadMark", {"sOffset": "0", "type": "solid", "weight": "standard", "color": "standard", "width": "0.01"})
 
 
+def open_below(xodr_path, spans):
+    """The OpenDRIVE text CARLA builds its world from. Its ground follows every road surface it draws, so under a bridge over open ground
+    (road_plan.open_spans) the surface is left out: the lanes have no width there, the deck is made of blocks (bridges.py). The file keeps them."""
+    tree = ET.parse(xodr_path)
+    for sp in spans or []:
+        for road in tree.getroot().iter("road"):
+            ud = road.find("userData")
+            if road.get("junction") != "-1" or ud is None or (ud.get("value") or "").lstrip("-") != sp["road"]:
+                continue
+            near = [p[0] for p in _profile(road) if any(math.hypot(p[1] - q[0], p[2] - q[1]) <= sp["half_m"] for q in sp["line"])]
+            if not near:
+                continue
+            a, b = min(near), max(near)
+            _cut(road, a)
+            _cut(road, b)
+            for sec in road.findall("lanes/laneSection"):
+                if not a - 1.0 <= float(sec.get("s")) < b - 1.0:
+                    continue
+                for lane in sec.iter("lane"):
+                    for el in lane.findall("width"):
+                        for k in "abcd":
+                            el.set(k, "0")
+                    for el in lane.findall("roadMark"):         # a hairline: without any the colours of all the lines after it shift
+                        el.set("width", "0.01")
+    return ET.tostring(tree.getroot(), encoding="unicode")
+
+
 def keep_roads_free(xodr_path, inner_right=()):
     """Clear the roadside wherever a lamp, sign or tree would stand on or right beside another road, and all along the roads in
     `inner_right` (ids of the SUMO roads that have another road close by on their right). Returns the metres of road cleared."""

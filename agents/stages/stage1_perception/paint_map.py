@@ -19,6 +19,7 @@ FRAME_EVERY_M = 0.8
 MIN_PAINT = 0.14             # share of looks at a cell that saw paint
 MIN_LINE_M = 25.0
 MAX_GAP_M = 16.0             # dashes, and cars that hide a line
+CHANGE = 0.7                  # share of a lane that a line has to move sideways under the car
 NOSE_M = 1.2                 # two lines this close are one line that splits
 SOLID = 0.85                 # a line with fewer holes than this is no dashed one
 CROSSED_M = 30.0             # the surface is still one road this far behind the place where the ego car drove across the nose
@@ -198,13 +199,14 @@ def find_split(lines, w):
     return sp
 
 
-def lane_changes(lines, split=None):
-    """[(s, +1 left | -1 right)]: lines that the ego car drives across. The two lines of a nose count as one."""
+def lane_changes(lines, split=None, w=3.5):
+    """[(s, +1 left | -1 right)]: lines that the ego car drives across. The two lines of a nose count as one. A line that only comes a little
+    way over to the other side is a crack in the road or a car that does not keep to the middle of its lane."""
     out = []
     for ln in lines:
         s, d = ln["s"], ln["d"]
         before, after = d[s < s[0] + 8.0], d[s > s[-1] - 8.0]
-        if min(abs(np.median(before)), abs(np.median(after))) < 0.5 or np.median(before) * np.median(after) > 0:
+        if min(abs(np.median(before)), abs(np.median(after))) < 0.5 or np.median(before) * np.median(after) > 0 or abs(np.median(after) - np.median(before)) < CHANGE * w:
             continue
         i = int(np.where(np.sign(d) != np.sign(np.median(after)))[0][-1])
         cross = 0.5 * (s[i] + s[min(i + 1, len(s) - 1)])             # between two dashes
@@ -279,7 +281,7 @@ def read(paint_and_start):
         return None
     w = spacing(lines)
     split = find_split(lines, w)
-    changes = lane_changes(lines, split)
+    changes = lane_changes(lines, split, w)
     s, e = ego_offset(lines, changes, w, split)
     out = {"lane_w": round(w, 2), "lines": len(lines), "lane_changes": [{"s": round(a, 1), "lanes": b} for a, b in changes], "offset": {"s": s, "e": e}, "split": None}
     if split:

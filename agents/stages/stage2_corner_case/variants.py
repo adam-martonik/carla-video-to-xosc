@@ -30,6 +30,8 @@ def corner_case_info(spec):
     road = spec.get("road") or {}
     ev_type = ev.get("type", "none")
     ev1 = next((a for a in actors if a.get("id") == ev.get("actor_id")), None) if ev_type != "none" else None
+    if ev.get("with") == "roadside":                            # one vehicle and a barrier: there is no second one to vary the timing against
+        ev1 = None
     ev2 = next((a for a in actors if a.get("id") == ev.get("actor2_id")), None) if ev1 is not None else None
     third_party = ev1 is not None and ev2 is not None and ev2 is not ev1
 

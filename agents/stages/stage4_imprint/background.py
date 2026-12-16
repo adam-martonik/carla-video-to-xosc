@@ -7,8 +7,10 @@ import math
 from agents.stages.stage4_imprint.road_frame import lane_offset
 from agents.stages.stage4_imprint.deconflict import deconflict_all_trajectories, pose_functions
 from agents.stages.stage4_imprint.kinematics import _ego_travel
+from agents.stages.stage4_imprint.measured_scene import corridors_of
 from agents.stages.stage4_imprint.replay import _replay_agents
 from agents.stages.stage4_imprint.replay_net import replay_on_net
+from agents.stages.stage4_imprint.waiting import place_waiting
 
 
 def beside_road(road, lane_idx, s_ego, r):
@@ -56,6 +58,8 @@ def background_traffic(ctx):
     replay = list(spec.get("replay") or [])
     ways = {}
     t_hi = round(max(T, float(expect.get("time_s") or T)), 2)
+    ctx.waiting = place_waiting(ctx, t_hi + 5.0)
+    replay = [r for r in replay if r["id"] not in ctx.waiting]
     protected = {"v1"} | {idmap.get(a["id"]) for a in (ev_actor, ev2) if a} | set(dashcam_resolved or ())
     t_event = float(expect["time_s"]) if event["type"] != "none" else None
     behind = bool(spec["road"].get("opposite"))             # the oncoming traffic has a road of its own, behind a wall
@@ -93,7 +97,10 @@ def background_traffic(ctx):
             if vid_c == "v1" or not p:
                 continue
             ic = p.get("intercept")
-            if ic:                           # the cut-in car drives beside/ahead in its source lane, then crosses to ego lane
+            if p.get("kinematic_track"):
+                if vid_c in protected_vids:
+                    corridors += corridors_of(p["kinematic_track"], road, s_ego_rp0, d_ego_off, T + 0.8)
+            elif ic:                           # the cut-in car drives beside/ahead in its source lane, then crosses to ego lane
                 if ic.get("cruise_speed_ms") is not None:
                     s_c0 = road.frame.to_sd(agents[vid_c]["x"], agents[vid_c]["y"])[0] - s_ego_rp0
                     vc = float(ic["cruise_speed_ms"])

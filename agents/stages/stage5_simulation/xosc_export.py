@@ -74,6 +74,13 @@ def crop_time(result, plan, hold_s=0.3):
     return (min(times) + hold_s) if times else None
 
 
+def _reverses(t, x, y, h):
+    """Whether a vehicle drives backwards, at every sample: from its motion over half a second."""
+    a, b = np.maximum(t - 0.25, t[0]), np.minimum(t + 0.25, t[-1])
+    dx, dy = np.interp(b, t, x) - np.interp(a, t, x), np.interp(b, t, y) - np.interp(a, t, y)
+    return dx * np.cos(h) + dy * np.sin(h) < -0.8 * np.maximum(np.hypot(dx, dy), 0.1)
+
+
 def build_scenario(recording, plan, xodr_name=None, result=None, dt=0.1, hold_s=0.3, description=None, ego_actor=None):
     """Turn a recording into the dict that xosc_writer.write_openscenario_xosc expects. Also returns a per-actor report.
     ego_actor: optional actor id (e.g. primary colliding vehicle) to designate as OpenSCENARIO 'hero' instead of plan['ego']."""
@@ -91,14 +98,17 @@ def build_scenario(recording, plan, xodr_name=None, result=None, dt=0.1, hold_s=
         wx, wy, wh = zip(*(carla_to_world(r[1], r[2], r[4]) for r in s))
         wz = s[:, 3]
         vtype = rec.get("type", "car")
-        sm = traj_smoothing.smooth_trajectory(s[:, 0], wx, wy, vtype, dt=dt, initial_heading=wh[0])
+        reverses = _reverses(s[:, 0], wx, wy, wh)               # it faces the other way than it moves
+        sm = traj_smoothing.smooth_trajectory(s[:, 0], wx, wy, vtype, dt=dt, initial_heading=wh[0] + (math.pi if reverses[0] else 0.0))
         z_out = np.interp(sm["times"], s[:, 0], wz)
+        back = np.interp(sm["times"], s[:, 0], reverses.astype(float)) > 0.5
+        heading = np.where(back, np.interp(sm["times"], s[:, 0], np.unwrap(wh)), sm["h"])
         lim = traj_smoothing.limits_for(vtype)
         entities.append({
             "name": aid, "ego": aid == ego, "kind": "pedestrian" if vtype == "pedestrian" else "vehicle", "vtype": vtype,
             "blueprint": rec.get("blueprint"), "color": rec.get("color"),
             "times": sm["times"].tolist(), "x": sm["x"].tolist(), "y": sm["y"].tolist(), "z": z_out.tolist(),
-            "h": sm["h"].tolist(), "v": sm["v"].tolist(),
+            "h": heading.tolist(), "v": sm["v"].tolist(),
             "limits": {"max_speed": lim["max_speed"], "max_accel": lim["max_accel"], "max_decel": lim["max_decel"]}})
         report[aid] = {"samples": int(len(s)), "max_deviation_m": round(sm["max_deviation_m"], 3)}
         t_end = max(t_end, float(sm["times"][-1]))

@@ -32,6 +32,11 @@ class Phase1State:
         self.raw_all = None
         self.crops_map = {}
         self.t_crash = self.how = None
+        self.crash_score = None
+        self.other_moments = []
+        self.contact_score = 0.0
+        self.event = None
+        self.size_types = {}              # raw track id -> type, where a look at the vehicle said more than the detector
         self.vfr_times = self.t_active = self.caps = None
         self.summary = self.roads = self.ego_motion = self.edges = None
         self.yellow_left = self.yellow_px = self.curve_dir_cached = None
@@ -56,6 +61,7 @@ def analyse_video(st):
     if not video_analysis.start_model(st):
         return
     video_analysis.find_crash_moment(st)
+    crash_analysis.recognise_event(st)
     video_analysis.read_hud_speeds(st)
 
     # Step 4: Single batched road/traffic/edges/curve/highway probe on VFR pre-crash keyframes (~3 s)

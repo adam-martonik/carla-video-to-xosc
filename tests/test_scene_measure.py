@@ -363,6 +363,29 @@ class TestForkFromTraffic(unittest.TestCase):
         self.assertEqual(sorted(fork2["ids"]), [2, 6])
         self.assertNotIn(5, fork2["ids"])
 
+    def test_a_car_on_the_higher_road_confirms_one_that_pulls_away(self):
+        s = [32.0 + 3.0 * k for k in range(28)]
+        away = {"id": 1, "kind": "same", "type": "car", "s": s, "d": [14.3 + 0.17 * max(x - 50.0, 0.0) for x in s], "elev_ratio": 1.06,
+                "t": [0.1 * k for k in range(28)]}
+        up = {"id": 43, "kind": "same", "type": "suv", "s": [74.0 + 2.0 * k for k in range(14)], "d": [18.5 - 0.3 * k for k in range(14)],
+              "elev_ratio": 1.42, "t": [0.1 * k for k in range(14)]}
+        road = [drift_track(10 + k, 3.5, 0.0, ratio=1.0) for k in range(3)]
+        fork = local_pipeline.fork_from_tracks([away, up] + road, 3.5)
+        self.assertEqual((fork["side"], sorted(fork["ids"])), ("left", [1, 43]))
+        self.assertTrue(45.0 < fork["s_split"] < 60.0, fork["s_split"])                     # where the first one leaves, not where it was first seen
+        for other in ({"elev_ratio": 1.0}, {"d": [8.0] * 14}, {"t": [1.0 * k for k in range(14)]}):     # level, in a lane beside, hardly moving
+            self.assertIsNone(local_pipeline.fork_from_tracks([away, dict(up, **other)] + road, 3.5), other)
+        self.assertIsNone(local_pipeline.fork_from_tracks([up] + road, 3.5))                # nobody leaves
+
+    def test_the_cars_that_leave_have_a_lane_before_the_split(self):
+        tracks = [drift_track(1, 14.2, 0.0, s0=20.0, ratio=1.3), drift_track(2, 16.0, 0.25, s0=110.0, ratio=1.4)]
+        for side, sign, m in (("left", 1.0, 2), ("right", -1.0, 0)):
+            prof = [{"d0": None, "d1": 60.0, "n": 4, "m": 0}, {"d0": 60.0, "d1": None, "n": 3, "m": 1 if side == "left" else 0}]
+            mine = [dict(t, d=[sign * v for v in t["d"]]) for t in tracks]
+            fork = {"side": side, "s_split": 60.0, "ids": [1, 2]}
+            local_pipeline.apply_fork(prof, fork, mine, 3.5, ego_j=3 if side == "left" else 0)
+            self.assertEqual([(sc["n"], sc["m"]) for sc in prof], [(5, 0), (3, m)], side)       # 14.2 m away is the fifth lane
+
     def test_branch_climbs_when_its_cars_read_higher_than_the_ego_road(self):
         base = [drift_track(10 + k, 3.5, 0.0, ratio=1.0) for k in range(4)]
         high = [drift_track(1, 12.0, 0.2, ratio=1.5), drift_track(2, 13.0, 0.2, ratio=1.3)]

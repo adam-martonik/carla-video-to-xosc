@@ -13,7 +13,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 from agents.stages.stage5_simulation.bridges import plan_bridges
-from agents.stages.stage5_simulation.roadside import keep_roads_free
+from agents.stages.stage5_simulation.roadside import keep_roads_free, open_below
 
 
 def find_netconvert():
@@ -265,9 +265,9 @@ def add_shoulders(xodr_path, width_m=3.0, sides=("right", "left"), one_way=None,
     return changed
 
 
-def load_xodr(client, xodr_path):
+def load_xodr(client, xodr_path, open_spans=()):
     import carla
-    xodr = open(xodr_path, encoding="utf-8").read()
+    xodr = open_below(xodr_path, open_spans) if open_spans else open(xodr_path, encoding="utf-8").read()
     client.generate_opendrive_world(xodr, carla.OpendriveGenerationParameters(
         vertex_distance=2.0, max_road_length=500.0, wall_height=0.0, additional_width=0.6,
         smooth_junctions=True, enable_mesh_visibility=True, enable_pedestrian_navigation=True))
@@ -479,6 +479,6 @@ def build_and_load_map(client, net_xml, out_dir=None, plan_road=None):
     elev_n = apply_elevation_profile(xodr_path, (plan_road or {}).get("elevation_profile"), plan_road=plan_road)
     inner = [rid for rid, sd in ((plan_road or {}).get("no_shoulder_sides") or {}).items() if "right" in sd]
     free = keep_roads_free(xodr_path, inner)
-    world = load_xodr(client, xodr_path)
+    world = load_xodr(client, xodr_path, (plan_road or {}).get("open_spans"))
     print(f"[map] loaded {world.get_map().name} from {os.path.basename(xodr_path)} ({n} signals moved off the lanes, {w} shoulder(s) added, {elev_n} elevation road(s), {free:.0f} m of roadside kept free)")
     return world

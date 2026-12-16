@@ -97,6 +97,8 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
         t_eff, t_delay = _driven_time(p_spec, t_val, stop_override)
         if t_eff <= 0.0:
             return 0.0
+        if p_spec.get("timeline"):
+            return _interp(t_eff, [q[0] for q in p_spec["timeline"]], [q[1] for q in p_spec["timeline"]])
         if p_spec.get("speed_profile"):
             n_sub = max(1, int(math.ceil(t_eff / 0.1)))
             dt_sub = t_eff / n_sub
@@ -105,6 +107,12 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
 
     def _travel_fn(p_spec, pts, stop_override=None):
         """Distance driven along pts at a time: the simulated driver slows down for tight bends."""
+        if p_spec.get("timeline"):                              # along the road; where that is on pts
+            along = [road.frame.to_sd(*q)[0] for q in pts]
+            cum = [0.0]
+            for q, r in zip(pts, pts[1:]):
+                cum.append(cum[-1] + math.hypot(r[0] - q[0], r[1] - q[1]))
+            return lambda t_: _interp(along[0] + _travel_dist(p_spec, t_, stop_override=stop_override), along, cum)
         prof = p_spec.get("speed_profile")
         times = arrival_times(pts, prof, len(pts) - 1, None if prof else max(_speed_at(p_spec, 0.0), 0.1))
         cum = [0.0]
@@ -141,6 +149,7 @@ def _sample_actor_poses(agents, plan_agents, road, t_grid, expect=None):
         if kt and len(kt) >= 1:
             kt_t = [float(r[0]) for r in kt]
             for tg in t_grid:
+                tg = min(tg, stop_ov) if stop_ov is not None else tg
                 if tg <= kt_t[0]:
                     x, y, h = float(kt[0][1]), float(kt[0][2]), float(kt[0][3])
                 elif tg >= kt_t[-1]:

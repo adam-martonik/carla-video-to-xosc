@@ -4,8 +4,10 @@ import os
 
 from agents.stages.stage4_imprint.background import background_traffic
 from agents.stages.stage4_imprint.context import BuildContext, CornerCase
+from agents.stages.stage4_imprint.drivable import make_drivable
 from agents.stages.stage4_imprint.implant import implant
 from agents.stages.stage4_imprint.map_road import MapRoad
+from agents.stages.stage4_imprint.measured_scene import restore_measured
 from agents.stages.stage4_imprint.output import write_outputs
 
 SCENE_ID = "video_interpreter_0000_split"
@@ -19,13 +21,15 @@ def _corner_case(case):
     by_id = {}
     for a in spec["actors"]:
         by_id.setdefault(a["id"], a)                 # the very objects of spec["actors"]: the placement compares by identity
+    roadside = spec["event"].get("with") == "roadside" and spec["event"]["type"] != "none"
     return CornerCase(
         ego=spec["ego"],
         event=spec["event"],
         v_e=case["ego_speed_ms"],
-        ev_actor=by_id.get(case["event_actor_id"]),
+        ev_actor=None if roadside else by_id.get(case["event_actor_id"]),
         ev2=by_id.get(case["event_actor2_id"]),
         third_party=case["third_party"],
+        hits_roadside=by_id.get(case["event_actor_id"]) if roadside else None,
         agg_dt=case["aggressor_time_offset_s"],
         agg_long_m=case["aggressor_long_offset_m"],
         t_shift=case["time_shift_s"],
@@ -52,4 +56,6 @@ def imprint(out_dir, scene_id=SCENE_ID):
     ctx.notes = list(road_map.get("notes") or [])
     implant(ctx)
     background_traffic(ctx)
+    restore_measured(ctx)
+    make_drivable(ctx)
     return write_outputs(ctx)

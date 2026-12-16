@@ -3,6 +3,8 @@ import math
 import os
 import time
 
+import numpy as np
+
 from agents.stages.stage1_perception.scene_spec import at_junction, four_way
 from agents.stages.stage1_perception.common import _cached, _save, log
 from agents.stages.stage1_perception import paint_map, road_interpretation, road_layout
@@ -15,6 +17,7 @@ from agents.stages.stage1_perception.road_interpretation import _travel_fns, for
 APPROACH = {"merging_from_left": ("beside", "left", "cutting_in"), "merging_from_right": ("beside", "right", "cutting_in"),
             "crossing_from_left": ("cross_left", "same", "crossing"), "crossing_from_right": ("cross_right", "same", "crossing"),
             "right_lane_straight": ("behind", "right", "driving"), "left_lane_straight": ("behind", "left", "driving"),
+            "ahead_driving": ("ahead", "same", "driving"), "ahead_left": ("ahead", "left", "driving"), "ahead_right": ("ahead", "right", "driving"),
             "oncoming": ("oncoming", "same", "driving"), "ahead": ("ahead", "same", "braking"), "from_behind": ("behind", "same", "driving")}
 
 
@@ -54,14 +57,17 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
             out_a["type_confidence"] = round(float(v["type_confidence"]), 3)
         if v.get("track_id") is not None:
             out_a["track_id"] = int(v["track_id"])
+        if v.get("track_ids"):
+            out_a["track_ids"] = [int(x) for x in v["track_ids"]]
         return out_a
 
     second_v = crash.get("second_vehicle")
+    roadside = crash.get("with") == "roadside"
     ego_inv = bool(crash.get("ego_involved", True)) and not isinstance(second_v, dict)   # two vehicles named = third-party crash
     collision = bool(crash.get("collision", True))
     first = mk(1, crash.get("first_vehicle"))
     actors = [first]
-    event = {"type": "collision" if collision else "near_miss", "actor_id": "c1", "actor2_id": None, "time_s": float(t_crash),
+    event = {"type": "collision" if collision else "near_miss", "actor_id": "c1", "actor2_id": None, "with": "ego", "time_s": float(t_crash),
              "description": str(crash.get("description", ""))[:160]}
     if tracked and tracked.get("ego_involved") is False and isinstance(tracked.get("second_vehicle"), dict):
         v1 = dict(crash.get("first_vehicle") or {})
@@ -70,11 +76,13 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
         second = mk(2, tracked["second_vehicle"])
         actors = [first, second]
         ego_inv = False
-        event["actor2_id"] = "c2"
+        event["actor2_id"], event["with"] = "c2", "vehicle"
+    elif roadside:
+        event["with"], ego_inv = "roadside", False
     elif not ego_inv:
         second = mk(2, second_v if isinstance(second_v, dict) else {"type": "car", "approach": "crossing_from_right", "speed": "slow"})
         actors.append(second)
-        event["actor2_id"] = "c2"
+        event["actor2_id"], event["with"] = "c2", "vehicle"
     elif first["relation"] == "ahead":
         first["distance_m"] = float((crash.get("first_vehicle") or {}).get("distance_m") or 25.0)
     if tracked and tracked.get("ego_lane") in ("left", "right") and spec["road"]["lanes_per_direction"] >= 2:
@@ -144,7 +152,7 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
                     spec["traffic"][k_tr] = max(0, int(spec["traffic"].get(k_tr, 0) or 0) - n_pl)
                 else:
                     spec["traffic"][k_tr] = 0
-    if collision:
+    if collision and not roadside and not (tracked or {}).get("from_evidence"):      # else nothing shows which parts touched
         if not ego_inv:
             v1_app = (crash.get("first_vehicle") or {}).get("approach")
             if tracked and (tracked.get("first_vehicle") or {}).get("approach"):
@@ -161,11 +169,41 @@ def apply_crash(spec, crash, t_crash, ego_speed=None, tracked=None):
     return reconcile_traffic(spec)
 
 
-def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_tracks=None, crops_map=None, t_turn=None):
+def _pan(video, lane_rows, cam, t0, t1, raw_tracks):
+    """pan(t) (visual_odometry.camera_turn) when the road moves through the picture as it only does with a camera that is turned, else None."""
+    from agents.stages.stage1_perception import camera_geom, visual_odometry
+    pts = [(float(r["t"]), float(r["vp"][0])) for r in lane_rows if r.get("vp")]
+    if not any(abs(a[1] - b[1]) > camera_geom.TURNS_SHARE * cam.w for a in pts for b in pts if 0.0 < b[0] - a[0] <= 1.1):
+        return None
+    boxes = [(o["t"], o["box"]) for obs in (raw_tracks or {}).values() for o in obs]
+    return visual_odometry.camera_turn(video, t0, t1 + 1.0, cam.w, (cam.vy - 0.14 * cam.h, cam.vy + 0.12 * cam.h),
+                                       lambda t: [b for q, b in boxes if abs(q - t) < 0.08])
+
+
+def _speed_past_crash(spec, raw_tracks, cam, v0, t_lo, t_hi, size_types=None):
+    """[(t, m/s)] of the ego car from a vehicle that crashed at the side of the road and stands there while the ego car drives up to it, or None."""
+    from agents.stages.stage1_perception import event_evidence, measured_motion
+    from agents.stages.stage1_perception.vehicle_types import spec_for
+    ev = spec.get("event") or {}
+    c1 = next((a for a in spec.get("actors") or [] if a.get("id") == ev.get("actor_id")), None)
+    if ev.get("with") != "roadside" or not c1 or not raw_tracks:
+        return None
+    obs = [o for i in c1.get("track_ids") or [c1.get("track_id")] for o in raw_tracks.get(i) or []]
+    if not obs:
+        return None
+    at = measured_motion.ego_speed_from_standing(obs, cam.f, spec_for(c1["type"])["height_m"], cam.w, float(ev["time_s"]) + 1.0)
+    at = [(t, v) for t, v in at if t <= t_hi + 1.0]
+    if not at or at[0][1] > v0:
+        return None
+    t_b = max(min(o["t"] for o in obs), float(ev["time_s"]) - 3.0, t_lo + 0.1)
+    return [(t_lo, v0), (min(t_b, at[0][0] - 0.5), v0)] + at + ([(t_hi, at[-1][1])] if at[-1][0] < t_hi else [])
+
+
+def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_tracks=None, crops_map=None, t_turn=None, size_types=None, t_leaves=None):
     """Camera, ego travel, stitched vehicle tracks and the bird's-eye lane map of the simulated stretch (agents/camera_geom,
     vehicle_tracks, bev_lanes). Each subsystem degrades independently so a missing/offline YOLO still keeps camera
     calibration, overlay ego speed profile, and TwinLiteNet BEV lane mapping. t_turn: when the ego car leaves its road, e.g. into a
-    roundabout; the lens is measured before that. Returns a JSON-able dict or None."""
+    roundabout; the lens is measured before that. t_leaves: from when on the picture shows the lines of the other road. Returns a JSON-able dict or None."""
     from agents.stages.stage1_perception import visual_odometry
     from agents.stages.stage1_perception import bev_lanes
     from agents.stages.stage1_perception import camera_geom
@@ -174,7 +212,8 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
     from agents.stages.stage1_perception import vehicle_tracks
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}
-    ego_hit_moving = (ev_m.get("type") == "collision" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
+    ego_hit_moving = (ev_m.get("type") == "collision" and ev_m.get("with", "ego") == "ego" and not ev_m.get("actor2_id")
+                      and spec["ego"].get("behavior") != "stopped")
     # Keep tracking up to +2.5 s past t_crash so converging_cutin_track sees the full impact window even if coarse
     # t_crash is slightly early, while capping BEV lane accumulation at +1.2 s so post-crash swerves don't distort lanes.
     post_pad = 2.5 if ego_hit_moving else 5.0
@@ -217,10 +256,17 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
                     if 0.45 * v0 <= v_vo <= 1.85 * max(v0, 6.0):
                         v0 = 0.65 * v0 + 0.35 * v_vo
             speeds, source = [(t_lo, v0), (t_hi, v0)], "scene speed (no overlay)"
+            slowed = _speed_past_crash(spec, raw_tracks, cam, v0, t_lo, t_hi, size_types)
+            if slowed:
+                speeds, source = slowed, "scene speed, then the standing crashed vehicle"
+                cnote += "; how the ego car slowed down before %.1f s was not seen" % slowed[2][0]
         s_ego = camera_geom.travel(speeds, t_v0)
         curve = camera_geom.RoadCurve(spec["road"].get("centerline"))
-        vx_at = camera_geom.vx_series(lane_rows, cam.vx)
-        vy_at = camera_geom.vy_series(lane_rows, cam.vy, vo=vo, frame_h=h)
+        stands = camera_geom.standing(speeds) if source == "overlay" or stopped else ()
+        t_leaves = t_turn if t_leaves is None else t_leaves
+        vx_at = camera_geom.vx_series(lane_rows, cam.vx, pan=_pan(video, lane_rows, cam, t_lo, t_hi, raw_tracks), width=cam.w,
+                                      stands=stands, t_turn=t_leaves)
+        vy_at = camera_geom.vy_series(lane_rows, cam.vy, vo=vo, frame_h=h, stands=stands, t_leaves=t_leaves)
         if source == "overlay":                    # distances ahead (and so other cars' speeds) depend on the focal length
             import numpy as np
             sp_t, sp_v = [t for t, _ in speeds], [v for _, v in speeds]
@@ -262,7 +308,8 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
                     cnote += "; road grade %.1f%% (%s) from depth" % (depth_grade * 100.0, dg_info.get("hint"))
         except Exception as de:
             log_fn("metric depth skipped: %s" % de)
-        tracks = vehicle_tracks.to_road_tracks(raw, cam, s_ego, y_b, curve=curve, vx_at=vx_at, vy_at=vy_at, stitch=True, crops_map=crops_map)
+        tracks = vehicle_tracks.to_road_tracks(raw, cam, s_ego, y_b, curve=curve, vx_at=vx_at, vy_at=vy_at, stitch=True, crops_map=crops_map,
+                                              size_types=size_types)
         obs = [(o["t"], o["box"]) for v_ in raw.values() for o in v_]
     except Exception as e:
         yolo_err = str(e)
@@ -315,7 +362,7 @@ def measure_scene(spec, video, duration, caps, lane_rows=None, log_fn=log, raw_t
             log_fn("painted lines could not be read: %s" % e)
     return {"camera": cam.to_dict(), "speeds": [[round(t, 2), round(v, 2)] for t, v in speeds], "speed_source": source, "paint": paint,
             "tracks": tracks, "lane_samples": samples, "t_v0": t_v0, "t_hi": t_hi, "note": note,
-            "depth_used": depth_used, "depth_grade": depth_grade, "vo": vo}
+            "lanes_ahead": road_interpretation.lanes_seen_ahead(lane_rows, cam), "depth_used": depth_used, "depth_grade": depth_grade, "vo": vo}
 
 
 def measure_crossroad_scene(spec, video, duration, caps, t_crash, log_fn=log, raw_tracks=None, crops_map=None):
@@ -328,7 +375,7 @@ def measure_crossroad_scene(spec, video, duration, caps, t_crash, log_fn=log, ra
     from agents.stages.stage1_perception import vehicle_tracks
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}
-    ego_hit_moving = (ev_m.get("type") == "collision" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
+    ego_hit_moving = (ev_m.get("type") == "collision" and ev_m.get("with", "ego") == "ego" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
     post_pad = 1.2 if ego_hit_moving else 3.5
     t_lo, t_hi = max(t_v0 - 0.5, 0.0), min(max(duration - 0.1, 0.0), t_v0 + T + post_pad)
     vo = None
@@ -393,7 +440,7 @@ def measure_crossroad_scene(spec, video, duration, caps, t_crash, log_fn=log, ra
 def apply_ego_speed(spec, scene):
     """With the ego speed from the overlay: spec.ego.speed_profile [[sim time, km/h], ...] for the simulation, and speed_kmh =
     the mean speed until the event, so that the scene builder's timing puts the ego car where the video had it."""
-    if scene.get("speed_source") != "overlay" or spec["ego"]["behavior"] == "stopped":
+    if not scene.get("speed_source") or not (scene["speed_source"] == "overlay" or "standing" in scene["speed_source"]) or spec["ego"]["behavior"] == "stopped":
         return
     import numpy as np
     t_v0, T = sim_window(spec)
@@ -408,37 +455,112 @@ def apply_ego_speed(spec, scene):
         spec["ego"]["speed_kmh"] = round(s_ego(t_v0 + T) / T * 3.6, 1)
 
 
+def _faces(tr, reversing):
+    """"same" or "oncoming": the way a vehicle that reverses faces, None when it stands across the road."""
+    from agents.stages.stage1_perception import measured_motion
+    t0, t1 = max(reversing, key=lambda r: r[1] - r[0])
+    g = next(g for g in measured_motion.motion_legs(tr) if g["t0"] == t0)
+    off = abs((g["heading"] + 180.0 + 180.0) % 360.0 - 180.0)
+    return "same" if off < 60.0 else ("oncoming" if off > 120.0 else None)
+
+
+def _keep_crash_paths(spec, crash_actors, by_raw, tracks_by_id, conv, tr_crash, t_v0, k_d, ego_side=None, t_crash=None):
+    """The measured path of every crash vehicle -> `measured.path` ([[t, s, d]] like spec.replay), `path_error_m` and `reversing`."""
+    from agents.stages.stage1_perception import measured_motion, vehicle_tracks
+    c1 = crash_actors[0]
+    for a in crash_actors:
+        if a is None or a.get("type") == "pedestrian":
+            continue
+        if a is c1 and conv is not None:
+            parts = [conv.get("prev_track"), conv["track"]]
+        else:
+            parts = []
+            for i in a.get("track_ids") or ([a["track_id"]] if a.get("track_id") is not None else []):
+                parts += [p for p in vehicle_tracks.pieces_of(list(tracks_by_id.values()), [i]) if p not in parts]
+            parts = sorted(parts, key=lambda p: p["t"][0]) or [tr_crash if a is c1 else None]
+        parts = [p for p in parts if p]
+        path, error = measured_motion.measured_path(parts, t_v0, k_d)
+        if path is None:
+            continue
+        m = a.get("measured") if isinstance(a.get("measured"), dict) else {"speed_kmh": a["speed_kmh"], "overtake": False}
+        m["path"] = path
+        if error is not None:
+            m["path_error_m"] = error
+        back = [r for p in parts for r in measured_motion.reversing_spans(p, ego_side, t_crash)]
+        if back:
+            m["reversing"] = [[round(t0 - t_v0, 2), round(t1 - t_v0, 2)] for t0, t1 in back]
+        a["measured"] = m
+
+
+def _as_contact(touched, lane_w):
+    """touched_ego_track() in the form of converging_cutin_track()."""
+    tr = touched["track"]
+    d0 = max(abs(float(v)) for v in tr["d"])
+    return {"track": tr, "prev_track": None, "skip_ids": [tr["id"]], "d_start": round(d0, 2), "lane_offset": max(1, int(round(d0 / max(lane_w, 1.0)))),
+            "v_meas": round(float(np.median([abs(v) for v in tr.get("v") or [0.0]])), 2), "t_impact": touched["t_impact"],
+            "side_strike": bool(abs(float(tr["d"][-1])) >= 1.8 and float(tr["z"][-1]) <= 12.0)}
+
+
+def _adopt_track(c1, tr):
+    """The crash vehicle is the one of this track: its type and colour, when another one was taken for it."""
+    from agents.stages.stage1_perception.scene_spec import COLORS
+    from agents.stages.stage1_perception.vehicle_types import ACTOR_TYPES
+    own = {int(tr["id"])} | {int(i) for i in tr.get("raw_ids") or []}
+    if c1.get("track_id") is not None and int(c1["track_id"]) in own:
+        return
+    c1["track_id"] = int(tr["id"])
+    c1.pop("track_ids", None)
+    c1["lane"] = "left" if float(np.median(tr["d"])) > 0.0 else "right"
+    if tr.get("type") in ACTOR_TYPES:
+        c1["type"] = tr["type"]
+    if tr.get("color") in COLORS:
+        c1["color"] = "%d,%d,%d" % COLORS[tr["color"]]
+
+
 def apply_replay(spec, scene, t_crash, log_fn=log):
     """Every measured vehicle track that is not one of the crash vehicles is replayed along its path (spec.replay, in simulation
-    time and metres from the ego start); the guessed background vehicles and per-lane traffic counts are dropped."""
+    time and metres from the ego start), and the crash vehicles get theirs as `measured.path`; the guessed background vehicles and
+    per-lane traffic counts are dropped."""
     import numpy as np
+    from agents.stages.stage1_perception import measured_motion
     from agents.stages.stage1_perception import vehicle_tracks
     tracks = scene["tracks"]
     if not tracks:
         return
     ev = spec.get("event") or {}
     third = bool(ev.get("actor2_id"))
+    roadside = ev.get("with") == "roadside"
     from agents.stages.stage1_perception.scene_spec import COLORS
     c1 = next((a for a in spec["actors"] if a["id"] == ev.get("actor_id")), None)
     rgb = (c1 or {}).get("color")
     color = next((k for k, v in COLORS.items() if rgb and "%d,%d,%d" % v == rgb), None)     # crash car's colour name
     lane_w = next((x["lane_w"] for x in scene.get("lane_samples") or [] if x.get("lane_w")), None)
-    k_d = 3.5 / lane_w if lane_w else 1.0          # positions across the road in simulation lanes (3.5 m)
+    w_map = float(spec["road"].get("lane_width_m") or 3.5)         # the width the lanes of the map get
+    k_d = w_map / lane_w if lane_w else 1.0          # positions across the road in lanes of the map
     t_v0, T = sim_window(spec)
     conv = None
-    if not third and t_crash is not None and c1 is not None and (c1.get("relation") == "beside" or c1.get("behavior") == "cutting_in"):
+    if not third and not roadside and t_crash is not None and c1 is not None and (c1.get("relation") == "beside" or c1.get("behavior") == "cutting_in"):
         conv = vehicle_tracks.converging_cutin_track(tracks, float(t_crash), side=c1.get("lane", "left"),
                                                      color=color, lane_w=lane_w or 3.5)
+        touched = vehicle_tracks.touched_ego_track(tracks, float(t_crash))
+        if touched is not None:                                  # what the vehicles themselves do, not the kind of crash that is looked for
+            conv = _as_contact(touched, lane_w or 3.5)
+            _adopt_track(c1, touched["track"])
+        elif conv is not None and abs(conv["t_impact"] - float(t_crash)) > vehicle_tracks.COARSE_S:
+            conv = None                                          # it came in at another time than the event
     by_raw = {}
     for tr in tracks:
         by_raw[int(tr["id"])] = int(tr["id"])
         for rid_ in tr.get("raw_ids") or []:
             by_raw[int(rid_)] = int(tr["id"])
+    for tr in sorted(tracks, key=lambda q: -len(q.get("t") or [])):
+        for rid_ in tr.get("split_from") or []:                  # only a later piece of this one is left
+            by_raw.setdefault(int(rid_), int(tr["id"]))
     c2 = next((a for a in spec["actors"] if a["id"] == ev.get("actor2_id")), None) if third else None
     if conv is not None:
         skip = set(conv["skip_ids"])
         tr_crash = conv["track"]
-        lane_off = max(1, int(round(conv["d_start"] * k_d / 3.5)))
+        lane_off = max(1, int(round(conv["d_start"] * k_d / w_map)))
         v_meas = conv["v_meas"]
         t_sim_ev = round(conv["t_impact"] - t_v0, 2)
         c_msg = "cut-in track matched: ids %s, starts %.1f m (%d lane(s)) from ego, impact at video %.1f s (sim %.1f s)" % (
@@ -450,8 +572,8 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
         # a stopped gap-framing car ahead of ego as c2 when c2 enters from behind after t_crash).
         skip = set()
         for ca in (c1, c2):
-            if ca and ca.get("track_id") is not None:
-                mapped = by_raw.get(int(ca["track_id"]))
+            for i in (ca or {}).get("track_ids") or [(ca or {}).get("track_id")]:
+                mapped = by_raw.get(int(i)) if i is not None else None
                 if mapped is not None:
                     skip.add(mapped)
         if not skip and t_crash is not None:
@@ -467,12 +589,15 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             tr_c1_m = next((tr for tr in tracks if int(tr["id"]) == mapped_c1), None) if mapped_c1 is not None else None
             if tr_c1_m is not None and float(tr_c1_m.get("first_t", 99.0)) <= float(t_crash) + 1.5 and float(tr_c1_m.get("last_t", -99.0)) >= float(t_crash) - 1.5:
                 skip.add(mapped_c1)
-        if not skip and t_crash is not None:
+        skip |= {by_raw[int(i)] for i in (c1 or {}).get("track_ids") or () if int(i) in by_raw}
+        if not skip and t_crash is not None and not roadside:
             skip = set(vehicle_tracks.crash_tracks(tracks, float(t_crash), ego_involved=not third, color=color))
         tr_crash = next((tr for tr in tracks if tr["id"] in skip), None)
-        lane_off = max(1, int(round(abs(tr_crash["d"][0]) * k_d / 3.5))) if (tr_crash and tr_crash.get("d")) else 1
+        lane_off = max(1, int(round(abs(tr_crash["d"][0]) * k_d / w_map))) if (tr_crash and tr_crash.get("d")) else 1
         v_meas = float(np.median([abs(v) for v in tr_crash["v"]])) if (tr_crash and tr_crash.get("v")) else None
         t_sim_ev = None
+    for a in (c1, c2):
+        skip |= {int(p["id"]) for p in vehicle_tracks.pieces_of(tracks, (a or {}).get("track_ids") or ())}
     # Rule 3: Always exclude grounded crash-actor track_ids (`c1`, `c2`) from replay so a crash actor is NEVER
     # spawned a second time as a background replay vehicle. When `conv` already matched a different converging
     # cut-in track (e.g. Video 1 split [77, 84] white sedan vs T60 white SUV), only also skip `c1.track_id` if
@@ -526,7 +651,7 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
                     vd_o = (pairs_d[-1][1][1] - pairs_d[0][1][1]) / dt_d
                     if mds < 3.5 and mdd < 2.0 and abs(vs_s - vs_o) < 4.5 and abs(vd_s - vd_o) < 3.5:
                         skip.add(oid)
-    if not third and skip and c1 is not None and (c1.get("relation") == "beside" or c1.get("behavior") == "cutting_in"):
+    if not third and not roadside and skip and c1 is not None and (c1.get("relation") == "beside" or c1.get("behavior") == "cutting_in"):
         sp_prof = spec["ego"].get("speed_profile")
         t_eval = t_sim_ev if (t_sim_ev is not None and 2.5 <= t_sim_ev <= 12.0) else T
         v_ego_ev = (float(np.interp(t_eval, [p[0] for p in sp_prof], [p[1] for p in sp_prof])) / 3.6) if sp_prof else (float(spec["ego"]["speed_kmh"]) / 3.6)
@@ -579,9 +704,11 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
     else:
         L_max = int(spec["road"].get("lanes_per_direction", 2))
         k_ego = 0 if spec["ego"]["lane"] == "right" or L_max == 1 else L_max - 1
-    d_ego = -(L_max - 0.5 - k_ego) * 3.5
+    d_ego = -(L_max - 0.5 - k_ego) * w_map
+    ego_side = lambda d: bool(spec["road"].get("one_way")) or d_ego + d * k_d < 0.0
+    _keep_crash_paths(spec, (c1, c2), by_raw, tr_by_id_all, conv, tr_crash if not third else None, t_v0, k_d, ego_side, t_crash)
     rep = []
-    ego_hit_moving = (not third and t_crash is not None and ev.get("type") == "collision" and spec["ego"].get("behavior") != "stopped")
+    ego_hit_moving = (not third and not roadside and t_crash is not None and ev.get("type") == "collision" and spec["ego"].get("behavior") != "stopped")
     has_collision_ev = (t_crash is not None and ev.get("type") == "collision")
     is_crossroad = at_junction(spec.get("road"))
     occ_skip_ids = set()
@@ -733,6 +860,10 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             continue
         from agents.stages.stage1_perception import traj_smoothing
         kind = tr["kind"]
+        reversing = measured_motion.reversing_spans(tr, ego_side, t_crash)
+        wrong_way = bool(spec["road"].get("one_way")) and kind == "oncoming" and measured_motion.drives_against_traffic(tr)
+        if reversing:                           # the lanes it belongs to are those of the way it faces
+            kind = _faces(tr, reversing) or kind
         if kind == "turning" and not is_crossroad and tr.get("s") and tr.get("d"):
             # Far-field perspective curve drift can mislabel a straight-driving car (e.g. Video 2 r28) as 'turning';
             # if it drives >= 25 m longitudinally with tight near-field lateral variance, keep it lane-following.
@@ -742,7 +873,7 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             first_d_span = max(d_arr[:half_n]) - min(d_arr[:half_n])
             if s_span_tr >= 25.0 and v_tr_med >= 3.5 and first_d_span < 2.2:
                 kind = "same" if (s_arr[-1] > s_arr[0]) else "oncoming"
-        if kind == "oncoming" and not is_crossroad:
+        if kind == "oncoming" and not is_crossroad and not reversing and not wrong_way:
             lat_med = d_ego + float(np.median(tr["d"])) * k_d
             tail_d = tr["d"][max(0, (3 * len(tr["d"])) // 4):]
             lat_near = d_ego + float(np.median(tail_d)) * k_d if tail_d else lat_med
@@ -776,6 +907,16 @@ def apply_replay(spec, scene, t_crash, log_fn=log):
             "path": [[round(t - t_v0, 2), round(s_, 2), round(d_ * k_d, 2)] for t, s_, d_ in pts],
             "speed": [[round(p[0] - t_v0, 2), round(v * 3.6, 1)] for p, v in zip(pts, spd)],
         }
+        error = measured_motion.track_error(tr)
+        if error is not None:
+            r_item["path_error_m"] = error
+        sights = measured_motion.sightings_if_standing(tr, t_crash if has_collision_ev else None)
+        if sights:
+            r_item["may_stand"] = [[round(t - t_v0, 2), c, s_, round(d_ * k_d, 2)] for t, c, s_, d_ in sights]
+        if reversing:
+            r_item["reversing"] = [[round(a - t_v0, 2), round(b - t_v0, 2)] for a, b in reversing]
+        if wrong_way:
+            r_item["wrong_way"] = True
         if tr.get("type_confidence") is not None:
             r_item["type_confidence"] = round(float(tr["type_confidence"]), 3)
         if tr.get("orientation"):
@@ -881,7 +1022,7 @@ def _is_genuine_oncoming(tr, spec, lane_w=3.5):
     import numpy as np
     ev = spec.get("event") or {}
     ego = spec.get("ego") or {}
-    if ev.get("type") == "collision" and not ev.get("actor2_id") and ego.get("behavior") != "stopped":
+    if ev.get("type") == "collision" and ev.get("with", "ego") == "ego" and not ev.get("actor2_id") and ego.get("behavior") != "stopped":
         t_ev = ev.get("time_s")
         if t_ev is not None and tr.get("first_t") is not None and float(tr["first_t"]) > float(t_ev) + 2.0:
             return False
@@ -1190,7 +1331,8 @@ def measure_straight_scene(st):
     from agents.stages.stage1_perception import vehicle_classifier
     ts = time.time()
     st.scene = _cached(st.out, "scene_measure.json", st.reuse) or measure_scene(
-        st.spec, st.video, st.dur, st.caps, log_fn=log, raw_tracks=st.active_raw, crops_map=st.crops_map, t_turn=ego_path.turns_at(st.path),
+        st.spec, st.video, st.dur, st.caps, log_fn=log, raw_tracks=st.active_raw, crops_map=st.crops_map, t_turn=ego_path.turns_at(st.path), t_leaves=ego_path.leaves_at(st.path),
+        size_types=st.size_types,
     )
     st.from_map = False
     if st.scene:

@@ -35,6 +35,28 @@ def _is_actor_hit(e):
     return str(e.get("other", "")).startswith(("vehicle", "walker"))
 
 
+def _evaluate_roadside(expect, events, window, detail):
+    """One vehicle hits a barrier: it does, when expected, and no two vehicles touch."""
+    reasons, who = detail["reasons"], expect["actors"][0]
+    hits = sorted(e.get("t_sim", 0.0) for e in events if e.get("actor") == who and str(e.get("other", "")).startswith("static.prop"))
+    detail["pair_collision"] = bool(hits)
+    if not hits:
+        reasons.append("no contact between %s and a barrier" % who)
+    else:
+        t_exp = float(expect["time_s"])
+        detail["contact_t_sim"] = t = min(hits, key=lambda q: abs(q - t_exp))
+        if abs(t - t_exp) > window:
+            reasons.append("time: contact at %.1f s, expected %.1f s +-%.1f" % (t, t_exp, window))
+    for e in events:
+        if _is_actor_hit(e):
+            reasons.append("unintended collision: %s hit %s at %.1f s" % (e.get("actor"), e.get("other_actor") or e.get("other"), e.get("t_sim", 0.0)))
+            break
+        if e.get("actor") == "v1" and e.get("other") != "static.road":
+            reasons.append("scenery: v1 hit scenery (%s) at %.1f s" % (e.get("other"), e.get("t_sim", 0.0)))
+            break
+    return not reasons, detail
+
+
 def evaluate(expect, result):
     """Returns (ok, detail). detail["reasons"] lists every rule that failed."""
     typ = expect.get("type", "none")
@@ -58,6 +80,8 @@ def evaluate(expect, result):
                 reasons.append("scenery: %s hit scenery (%s) at %.1f s" % (e.get("actor"), e.get("other"), e.get("t_sim", 0.0)))
                 break
         return not reasons, detail
+    if expect.get("with") == "roadside":
+        return _evaluate_roadside(expect, events, window, detail)
     a, b = actors[0], actors[1]
     pair = [e for e in events if {e.get("actor"), e.get("other_actor")} == {a, b}]
     d = result.get("min_pair_dist_m", {}).get("-".join(sorted((a, b))))
@@ -269,10 +293,14 @@ def search(out_dir, scene_id, run_fn, max_iter=MAX_ITER, log=print):
     _dump(base, os.path.join(out_dir, scene_id + "_motion_base.json"))
     expect = base.get("expect", {"type": "none", "actors": ["v1"]})
     variants = NONE_VARIANTS if expect.get("type") in ("none", "miss") else VARIANTS
+    target = (expect.get("actors") or [None])[-1] if len(expect.get("actors") or []) > 1 else None
+    on_path = expect.get("with") == "roadside" or bool(((base.get("agents") or {}).get(target) or {}).get("kinematic_track"))
+    if on_path:                                    # it drives where it was measured: the contact happens there by itself, or it does not
+        variants = [{}]
     history, best, it = [], None, 0
     dropped = []                                   # replayed vehicles taken out because they were in the way of the crash
     queue = list(variants[:max_iter])
-    tried_adaptive = False
+    tried_adaptive = on_path
     idx_q = 0
     while idx_q < len(queue) and idx_q < max_iter:
         variant = queue[idx_q]

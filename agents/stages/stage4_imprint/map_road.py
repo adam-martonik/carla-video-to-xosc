@@ -35,6 +35,8 @@ class MapRoad:
         self.diverge_d_m, self.diverge_len_m = shape["diverge_d_m"], shape["diverge_len_m"]
         self.rise_start_m, self.rise_len_m = shape["rise_start_m"], shape["rise_len_m"]
         self.walls = {side for side in ("left", "right") if (road_map.get("road_plan") or {}).get("edge_" + side) == "barrier"}
+        self.shoulder_m = float(road_map.get("shoulder_m") or 3.0)
+        self.fork = (road_map.get("road_plan") or {}).get("fork")
         self.net = LaneNet(road_map["lanes"])
         self.junctions = road_map["junctions"]
         self.has_height = any(abs(p[2]) > 0.01 for ln in road_map["lanes"] for p in ln["line"])
@@ -117,6 +119,42 @@ class MapRoad:
             if s < sc["s1"]:
                 return sc
         return self.sections[-1]
+
+    def lane_gap(self, x, y):
+        """Distance (m) from the edge of the nearest lane; 0 on it."""
+        hit = self.net.nearest(x, y, None, 200.0)
+        if hit is None:
+            return 200.0
+        px, py = self.net.frames[hit[0]].to_xy(hit[1])
+        return max(math.hypot(x - px, y - py) - 0.5 * self.W, 0.0)
+
+    def barriers_at(self, s):
+        """{"right" | "left" | "gore": d} of the barriers at distance s: where the simulation puts them (agents/stages/README.md)."""
+        sc, fork, out = self.section(s), self.fork, {}
+        pulled = 0.0
+        if fork and s > float(fork["s_b"]):
+            u = max(0.0, min(1.0, (s - float(fork["s_b"])) / max(float(fork.get("diverge_len_m", 100.0)), 1.0)))
+            pulled = float(fork.get("diverge_d_m", 10.0)) * u * u * (3.0 - 2.0 * u)
+        for side in self.walls:
+            if side == "left" and not self.one_way:
+                continue
+            away = bool(fork and s >= float(fork["s_b"]) and fork.get("side") == side and fork.get("leave_j"))
+            if side == "right":
+                edge = (max(fork["leave_j"]) + 1) * self.W + pulled if away else (sc["m"] + sc["n"]) * self.W
+                out["right"] = -(edge + self.shoulder_m + 0.3)
+            else:
+                edge = -min(fork["leave_j"]) * self.W + pulled if away else -sc["m"] * self.W
+                out["left"] = edge + self.shoulder_m + 0.3
+        split = next((q for q in self.sections if q.get("branch")), None) if not fork else None
+        if split and s >= split["s0"]:                          # the other road is on that side, with a barrier between the two
+            left = split["branch"].get("side") == "left"
+            edge, out_ = (-sc["m"] * self.W, 1.0) if left else (-(sc["m"] + sc["n"]) * self.W, -1.0)
+            out.pop("left" if left else "right", None)
+            if self.walls and self.lane_gap(*self.frame.to_xy(s, edge + out_ * 1.6)) >= 1.5:
+                out["gore"] = edge + out_ * 0.7
+        if self.walls and pulled >= 3.2:
+            out["gore"] = -sc["m"] * self.W + 0.7 if fork.get("side") == "left" else -(sc["m"] + sc["n"]) * self.W - 0.7
+        return out
 
     def lanes_at(self, s):
         """Indices k of the lanes that exist at distance s."""

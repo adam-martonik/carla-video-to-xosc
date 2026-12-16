@@ -184,34 +184,89 @@ class RoadCurve:
         return np.interp(s + Z, self.s, self.I) - np.interp(s, self.s, self.I) - np.interp(s, self.s, self.psi) * Z
 
 
-def vx_series(lane_rows, default):
+TURNS_SHARE = 0.10           # a camera that turns by more than this share of the picture within a second is held in the hand
+
+
+STANDS_MS, STANDS_S = 0.3, 1.0
+
+
+def standing(speeds):
+    """[(from, to)] in which the ego car stood, from [(t, m/s)]."""
+    out, since, last = [], None, None
+    for t, v in list(speeds) + [(None, 99.0)]:
+        if v <= STANDS_MS:
+            since = t if since is None else since
+            last = t
+        elif since is not None:
+            if last - since >= STANDS_S:
+                out.append((since, last))
+            since = None
+    return out
+
+
+def _held(lane_rows, pts, stands, default):
+    """[(from, to, value)]: what the windows [(t, value)] showed when the car stopped; of all of them when it stood from the start."""
+    out = []
+    for a, b in stands:
+        from_the_start = a <= min(r["t"] for r in lane_rows) + 0.5
+        rows = [x for t, x in pts if (a <= t <= b if from_the_start else a - 2.0 <= t <= a + 0.5)]
+        out.append((a, b, float(np.median(rows)) if rows else default))
+    return out
+
+
+def vx_series(lane_rows, default, pan=None, width=None, stands=(), t_turn=None):
     """vx(t): the vanishing point's column over time from the lane detector's windows (median of the windows within 1 s, so a
-    single bad window does not tilt a frame), the video's median where none is near."""
+    single bad window does not tilt a frame), the video's median where none is near. pan(t) (visual_odometry.camera_turn): how far the picture
+    moved; when the camera is turned quickly, the windows only say where the road is in the picture that pan has moved.
+    stands: [(from, to)] in which the ego car stood. Its camera does not turn then, so the point stays where it was when the car stopped,
+    whatever lines of a crossing road the windows show meanwhile. t_turn: when it leaves its road, e.g. into a roundabout. From then on the
+    windows show other roads and the turn is in the path it drove: straight ahead is where it is for the camera (default)."""
+    if t_turn is not None:
+        before = vx_series([r for r in lane_rows if r["t"] < t_turn], default, pan, width, stands)
+        return lambda t: before(t) if t < t_turn else default
     pts = sorted((r["t"], r["vp"][0]) for r in lane_rows if r.get("vp"))
     if not pts:
         return lambda t: default
+    if pan is not None and width and max(abs(pan(t + 1.0) - pan(t)) for t in np.arange(pts[0][0], pts[-1][0] + 0.1, 0.25)) > TURNS_SHARE * width:
+        seen = [(t, x) for t, x in pts if not any(a + 0.5 < t <= b for a, b in stands)]
+        rest = [(t, x - pan(t)) for t, x in seen or pts]
+        smooth = [(t, float(np.median([q for u, q in rest if abs(u - t) <= 1.3]))) for t, _ in rest]
+        ts, qs = [p[0] for p in smooth], [p[1] for p in smooth]
+        # while it stands: as when it stopped
+        when = lambda t: next((a for a, b in stands if a <= t <= b), t)
+        return lambda t: float(np.interp(when(t), ts, qs)) + pan(t)
+
+    held = _held(lane_rows, pts, stands, default)
 
     def vx(t):
-        near = [x for tt, x in pts if abs(tt - t) <= 1.0]
+        for a, b, x in held:
+            if a <= t <= b:
+                return x
+        near = [x for tt, x in pts if abs(tt - t) <= 1.0 and not any(a < tt < b for a, b, _ in held)]
         return float(np.median(near)) if near else default
     return vx
 
 
-def vy_series(lane_rows, default_vy, vo=None, frame_h=None):
+def vy_series(lane_rows, default_vy, vo=None, frame_h=None, stands=(), t_leaves=None):
     """Per-frame pitch-stabilized horizon row `vy(t)` combining lane vanishing-point vertical trend
-    with high-pass visual-odometry pitch deviations (`dvy_norm`), cancelling braking nose-dive and road bumps."""
+    with high-pass visual-odometry pitch deviations (`dvy_norm`), cancelling braking nose-dive and road bumps.
+    stands, t_leaves: as for vx_series (t_turn), the windows do not count while the car stands and after it left its road."""
     pts = sorted((float(r["t"]), float(r["vp"][1])) for r in (lane_rows or []) if r.get("vp"))
     vo_ts = np.asarray((vo or {}).get("t") or [], dtype=float)
     vo_dvy = np.asarray((vo or {}).get("dvy_norm") or [], dtype=float)
     h_px = float(frame_h or 540.0)
     max_shift = 0.06 * h_px
+    if t_leaves is not None:
+        pts = [p for p in pts if p[0] < t_leaves]
+    held = _held(lane_rows, pts, stands, float(default_vy)) if pts else []
 
     def vy(t):
         t = float(t)
         base = float(default_vy)
         if pts:
-            near = [y for tt, y in pts if abs(tt - t) <= 1.2]
-            if len(near) >= 2:
+            near = [y for tt, y in pts if abs(tt - t) <= 1.2 and not any(a < tt < b for a, b, _ in held)]
+            near = next(([y, y] for a, b, y in held if a <= t <= b), near)
+            if len(near) >= 2 and (t_leaves is None or t < t_leaves):
                 med_y = float(np.median(near))
                 # Gently track low-frequency horizon drift while rejecting outliers
                 if abs(med_y - default_vy) <= max_shift:

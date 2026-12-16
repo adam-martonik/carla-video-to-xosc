@@ -101,6 +101,29 @@ class TestSmoothTrajectory(unittest.TestCase):
         self.assertGreater(float(r["v"][-1]), 5.0)
         self.assertGreater(float(r["x"][-1]), float(r["x"][-2]))
 
+    def test_position_returns_to_the_measurement_after_a_speed_the_car_cannot_do(self):
+        """A jump in the measured distance (a detector box that changes size) costs the limiter some metres there. They
+        must not stay missing for the rest of the track: the car is where it was measured again soon after."""
+        t = np.arange(0.0, 12.0, 0.1)
+        x = np.where(t < 3.0, 2.0 * t, 6.0 + 16.0 * (t - 3.0))            # 2 -> 16 m/s at once, then steady
+        r = ts.smooth_trajectory(t, x, np.zeros_like(t), "car", meas_std=0.5, process_std=1.5)
+        late = t > 7.0
+        self.assertLess(float(np.max(np.abs(np.interp(t, r["times"], r["x"]) - x)[late])), 0.5)
+        self.assertLessEqual(float(np.max(np.diff(r["v"][2:-2]) / 0.1)), ts.LIMITS["car"]["max_accel"] + 0.5)
+
+    def test_turn_in_the_start_heading_does_not_slow_the_whole_track(self):
+        """The car starts across the road and turns into it (a cut-in): no false bend at the first sample."""
+        t = np.arange(0.0, 6.0, 0.1)
+        x, y = 12.0 * t, 8.0 - 8.0 * np.clip(t / 3.0, 0.0, 1.0)
+        r = ts.smooth_trajectory(t, x, y, "car", meas_std=0.5, process_std=1.5)
+        self.assertLess(r["max_deviation_m"], 1.0)
+
+    def test_reversing_is_kept_in_the_path(self):
+        t = np.arange(0.0, 8.0, 0.1)
+        x = np.where(t < 2.0, 4.0 * t, 8.0 - 2.0 * np.clip(t - 3.0, 0.0, None))
+        r = ts.smooth_trajectory(t, x, np.zeros_like(t), "car", meas_std=0.3, process_std=1.5)
+        self.assertAlmostEqual(float(r["x"][-1]), float(x[-1]), delta=0.8)
+
 
 if __name__ == "__main__":
     unittest.main()

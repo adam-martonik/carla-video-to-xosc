@@ -361,6 +361,9 @@ def features(places, lanes, s_ego, tracks=(), t_event=None, event_crosses=False,
             f = {"kind": "crossing_road", "at_m": at, "angle_deg": 90.0, "height_m": 6.0 if k == "bridge_above" else -6.0, "lanes": 2, "lanes_opposite": 2,
                  "evidence": "seen", "assumed": ["at_m", "angle_deg", "height_m", "lanes"], **({"crosses": p["crosses"]} if p.get("crosses") else {})}
             seen = p.get("view") or {}
+            if seen.get("at_m") is not None:
+                f.update(at_m=seen["at_m"], evidence="measured")
+                f["assumed"].remove("at_m")
             if seen.get("t_under") is not None:
                 f.update(at_m=round(s_ego(seen["t_under"]), 1), evidence="measured")
                 f["assumed"].remove("at_m")
@@ -368,6 +371,8 @@ def features(places, lanes, s_ego, tracks=(), t_event=None, event_crosses=False,
                 if seen.get(size) is not None:
                     f[size] = seen[size]
                     f["assumed"].remove(size)
+            if seen.get("reach_m") is not None:
+                f["reach_m"] = seen["reach_m"]
             out.append(f)
         else:
             side = k.split("_")[1]
@@ -486,6 +491,37 @@ def guesses(found, behind=None):
     return out
 
 
+def ramp_foot(road, side):
+    """Where the ramp begins on which the ego car climbs away from the road on this side, or None."""
+    for sc in road.get("lane_profile") or []:
+        br = sc.get("branch") or {}
+        if br.get("side") == side and br.get("rise_m", 0.0) < 0.0 and road.get("elevation_profile"):
+            return float(sc["d0"])
+    return None
+
+
+RAMP_GRADE = 0.10            # steepest ramp that is built
+MEETS_AFTER_M = (15.0, 60.0)        # a ramp meets the road of the bridge this far behind the bridge
+LEVEL_M = 15.0               # ... and is level for the last metres
+
+
+def lead_up(road, found):
+    """A ramp beside which a bridge was measured climbs up to the road on that bridge (its own height was only assumed)."""
+    for f in found:
+        foot = ramp_foot(road, f.get("crosses")) if f["kind"] == "crossing_road" and f.get("crosses") else None
+        if foot is None or "height_m" in f["assumed"]:
+            continue
+        top = max(f["at_m"] + MEETS_AFTER_M[0] - LEVEL_M, foot + f["height_m"] / RAMP_GRADE)
+        if top + LEVEL_M > f["at_m"] + MEETS_AFTER_M[1]:
+            continue
+        for sc in road["lane_profile"]:
+            if sc.get("branch"):
+                sc["branch"]["rise_m"] = -f["height_m"]
+        road["elevation_profile"] = [[0.0, 0.0], [round(foot, 1), 0.0], [round(top, 1), f["height_m"]], [round(top + 150.0, 1), f["height_m"]]]
+        return "the ramp leads up to the road on the bridge at %.0f m, %.1f m high (that the two meet is assumed)" % (f["at_m"], f["height_m"])
+    return None
+
+
 def place(st):
     """Turn what was seen into road.features, with the distances and angles that were measured."""
     from agents.stages.stage1_perception import bridge_view, camera_geom
@@ -505,6 +541,9 @@ def place(st):
         if p["key"] == "bridge_above" and p.get("passed") is not None and cam:
             known = (st.scene or {}).get("speed_source") == "overlay"
             p["view"] = bridge_view.measure(st.video, p["passed"], cam, _speed_at(speeds, p["passed"]) if known else None)
+        elif p["key"] == "bridge_above" and p.get("crosses") and cam:
+            p["view"] = bridge_view.measure_beside(st.video, p["t0"], p["t1"], cam, camera_geom.travel(speeds, t_v0), road.get("centerline"),
+                                                   ramp_foot(road, p["crosses"]), p["crosses"])
     ring = None
     if st.path:
         from agents.stages.stage1_perception import ego_path
@@ -537,6 +576,9 @@ def place(st):
         # the frames around the event show a junction, its side roads stayed unclear
         found.insert(0, four_way(int(road["lanes_per_direction"]), road.get("traffic_signals"), evidence="unknown"))
         unknown.append("which roads meet at the junction of the event: built with four")
+    led = lead_up(road, found)
+    if led:
+        unknown.append(led)
     road["features"] = found
     road["traffic_signals"] = any(f.get("signals") for f in found)
     behind = opposite(rows, min(int(road["lanes_per_direction"]), 3), (st.scene or {}).get("tracks")) if road.get("one_way") else None

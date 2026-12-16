@@ -2,7 +2,7 @@
 Implant: put the corner case (ctx.case) onto the map (ctx.road).
 
 Steps, in order: classify -> place_ego -> add_synthetic_traffic -> plan_third_party -> place_actors ->
-finish_expectations. The road is only ever asked through map_road.py.
+finish_expectations -> follow_measured. The road is only ever asked through map_road.py.
 """
 import math
 
@@ -14,6 +14,7 @@ from agents.stages.stage4_imprint.implant_actors import place_cut_in, place_junc
 from agents.stages.stage4_imprint.junction import crosses, ego_start as ego_start_at_junction, pick_junction, plan_pair
 from agents.stages.stage4_imprint.kinematics import _ego_travel, _estimate_polyline_arrival_s
 from agents.stages.stage4_imprint.lane_net import rounded
+from agents.stages.stage4_imprint.measured_scene import follow_measured
 from agents.stages.stage4_imprint.synthetic_traffic import junction_traffic_actors, traffic_actors
 
 
@@ -369,3 +370,4 @@ def implant(ctx):
         plan_pair(ctx)
     place_actors(ctx)
     finish_expectations(ctx)
+    follow_measured(ctx)

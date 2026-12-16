@@ -91,6 +91,9 @@ class LaneNet:
         f = self.frames[lane_id]
         return f.heading(f.length if end else 0.0)
 
+    def lane_heading_at(self, lane_id, s):
+        return self.frames[lane_id].heading(s)
+
     def z_at(self, lane_id, s):
         """Height of a lane at distance s along it."""
         line, cum = self.lanes[lane_id]["line"], self.frames[lane_id].cum

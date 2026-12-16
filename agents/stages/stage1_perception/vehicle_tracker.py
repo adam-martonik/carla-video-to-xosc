@@ -484,9 +484,10 @@ def _is_adjacent_queue_car(tr, tc):
 
 def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=None,
                    yellow_left=0.0, ego_speed_kmh=50.0, crop_classifier=None, refine_c1=False,
-                   yellow_px=None, crop_probs_classifier=None):
+                   yellow_px=None, crop_probs_classifier=None, pair=None):
     """Fuse grounded vehicle tracks with road probes and ego motion into structured scene evidence,
-    using crash-anchored backward tracing to identify the colliding vehicle(s) and protect sightline occluders."""
+    using crash-anchored backward tracing to identify the colliding vehicle(s) and protect sightline occluders. pair: whether two other
+    vehicles met (None: not known, then only looked for when the camera stands still)."""
     tc = float(t_crash)
     motion = ego_motion or {}
     camera_steady = bool(motion.get("camera_steady", False))
@@ -537,7 +538,7 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
     c2_tr = None
     ego_involved = True
     second_vehicle = None
-    if camera_steady and c1_tr is not None:
+    if camera_steady and c1_tr is not None and pair is not False:
         best_c2 = None
         for tr in tracks:
             if tr is c1_tr or tr["stationary"] or tr["min_Z"] > 15.0:
@@ -782,7 +783,7 @@ def analyze_tracks(tracks, frame_w, t_crash, roads=None, ego_motion=None, edges=
 
 def analyze_from_yolo(video, raw_tracks, frame_w, frame_h, t_crash, duration, roads=None,
                       ego_motion=None, edges=None, yellow_left=0.0, ego_speed_kmh=50.0, yellow_px=None,
-                      cam=None, y_bottom=None, preclassified=None, crops_map=None):
+                      cam=None, y_bottom=None, preclassified=None, crops_map=None, pair=None):
     """Fast grounded 3D vehicle analysis backed by YOLO26+BoT-SORT tracks (or pre-classified road tracks)."""
     if t_crash is None:
         return None
@@ -834,13 +835,13 @@ def analyze_from_yolo(video, raw_tracks, frame_w, frame_h, t_crash, duration, ro
     return analyze_tracks(
         tracks, frame_w, tc, roads=roads, ego_motion=ego_motion, edges=edges,
         yellow_left=yellow_left, ego_speed_kmh=ego_speed_kmh, crop_probs_classifier=_crop_probs_clf,
-        refine_c1=True, yellow_px=yellow_px,
+        refine_c1=True, yellow_px=yellow_px, pair=pair,
     )
 
 
 def analyze_video(video, t_crash, duration, roads=None, ego_motion=None, edges=None,
                   yellow_left=0.0, ego_speed_kmh=50.0, raw_tracks=None, frame_hw=None, yellow_px=None,
-                  cam=None, y_bottom=None, preclassified=None, crops_map=None):
+                  cam=None, y_bottom=None, preclassified=None, crops_map=None, pair=None):
     """Run grounded multi-frame 3D vehicle detection and fusion over the crash approach window.
     Uses fast YOLO tracks when provided (or available), falling back to VLM frame detection."""
     if t_crash is None:
@@ -850,7 +851,7 @@ def analyze_video(video, t_crash, duration, roads=None, ego_motion=None, edges=N
             video, raw_tracks, frame_hw[1], frame_hw[0], t_crash, duration,
             roads=roads, ego_motion=ego_motion, edges=edges,
             yellow_left=yellow_left, ego_speed_kmh=ego_speed_kmh, yellow_px=yellow_px,
-            cam=cam, y_bottom=y_bottom, preclassified=preclassified, crops_map=crops_map,
+            cam=cam, y_bottom=y_bottom, preclassified=preclassified, crops_map=crops_map, pair=pair,
         )
     tc = float(t_crash)
     dur = float(duration)
@@ -871,5 +872,5 @@ def analyze_video(video, t_crash, duration, roads=None, ego_motion=None, edges=N
     return analyze_tracks(
         tracks, frame_w, tc, roads=roads, ego_motion=ego_motion, edges=edges,
         yellow_left=yellow_left, ego_speed_kmh=ego_speed_kmh, crop_classifier=_crop_clf,
-        refine_c1=True, yellow_px=yellow_px,
+        refine_c1=True, yellow_px=yellow_px, pair=pair,
     )

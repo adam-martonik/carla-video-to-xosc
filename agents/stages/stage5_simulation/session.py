@@ -25,8 +25,8 @@ from agents.stages.stage5_simulation.xosc_export import TRAJ_SUFFIX, TrajectoryR
 from agents.stages.stage5_simulation.barriers import spawn_barriers
 from agents.stages.stage5_simulation.bridges import spawn_bridges
 from agents.stages.stage5_simulation.camera import _is_vehicle_actor, bgra_bytes_to_bgr, crash_focus_transform, dashcam_mount_transform, predict_dashcam_pose, resolve_dashcam_actors, should_use_first_person_spectator, smooth_camera_pose
-from agents.stages.stage5_simulation.constants import CAR_LENGTH, DT, MAX_CONTACTS
-from agents.stages.stage5_simulation.contacts import _cleanup, detect_obb_contact, freeze_actors_for_exit, imminent_kinematic_contact, release_kinematic_to_physics, sample_kinematic_track
+from agents.stages.stage5_simulation.constants import CAR_LENGTH, DT, MAX_CONTACTS, OFF_ROAD_M
+from agents.stages.stage5_simulation.contacts import BACK_S, SteeredWheels, _cleanup, back_on_track, contact_normal, detect_obb_contact, freeze_actors_for_exit, ground_height, imminent_kinematic_contact, release_kinematic_to_physics, sample_kinematic_track, track_velocity
 from agents.stages.stage5_simulation.environment import _apply_vehicle_lights, compute_dynamic_light_state, weather_for
 from agents.stages.stage5_simulation.followers import IDMBackgroundFollower, InterceptFollower, RouteFollower
 from agents.stages.stage5_simulation.kinematics import _fork_disp, _has_delayed_start, _launch_velocity_vec, angular_rate_pyr, profile_speed, rel_in_frame, ttc
@@ -278,8 +278,9 @@ class SimSession:
                 self.provisional_smart_id = cands_p[0] if cands_p else self.plan.get("ego", "v1")
 
         self.pending_spawns = {}
-        self.kin_z, self.kin_spd = {}, {}
+        self.kin_z, self.kin_spd, self.wheels = {}, {}, {}
         self.kin_released = {}     # aid -> t_sim when kinematic vehicle was released to live physics on collision
+        self.barrier_ids, self.barriers, self.at_barrier = [], None, False      # spawned barriers, and whether the crash vehicle touches one
         self.static_hit = {}       # aid -> t_sim when static parked/stopped vehicle was struck by another vehicle
         # ---- spawn (Rule 1: every active actor spawns at t = 0.0; mid-sim pop-in spawning is prohibited)
         for aid, a in self.agents.items():
@@ -309,9 +310,12 @@ class SimSession:
                 p = self.world.try_spawn_actor(bps[0], carla.Transform(carla.Location(x, y, z), carla.Rotation(yaw=o["rotation"][1])))
                 if p is not None:
                     self.spawned_ids.append(p.id)
-        n_bar, n_bar_failed = spawn_barriers(self.world, self.bp_lib, self.plan.get("road"), self.spawned_ids)
+        n_before = len(self.spawned_ids)
+        n_bar, n_bar_failed = spawn_barriers(
+            self.world, self.bp_lib, self.plan.get("road"), self.spawned_ids, tracks=self._measured_tracks())
         if n_bar or n_bar_failed:
             print(f"[motion] barrier props: {n_bar} placed, {n_bar_failed} could not be spawned")
+        self.barrier_ids = list(self.spawned_ids[n_before:])
         n_br, n_br_failed = spawn_bridges(self.world, self.bp_lib, self.plan.get("road"), self.spawned_ids)
         self.has_bridges = n_br > 0
         if n_br or n_br_failed:
@@ -384,6 +388,12 @@ class SimSession:
     def is_kinematic(self, aid_):
         return bool((self.plan["agents"].get(aid_) or {}).get("kinematic_track")) and aid_ not in self.kin_released
 
+    def _drive(self, aid, fol, now_abs, now):
+        """One step of a follower. A car that is moved without physics has no speed in CARLA, the follower gets it from here."""
+        others = {k: a for k, a in self.actors.items() if k != aid and a.is_alive}
+        fol.moved = {a.id: self.kin_spd[k] for k, a in others.items() if self.is_kinematic(k) and k in self.kin_spd}
+        fol.v.apply_control(fol.control(list(others.values()), DT, now_abs, now))
+
     def _build_followers(self):
         """Pick the ego / smart-car target, the controllable vehicle and a follower per driving actor."""
         from agents.stages.stage5_simulation import ego_control
@@ -431,6 +441,7 @@ class SimSession:
             if aid in self.actors and spec["mode"] == "drive" and not self.is_kinematic(aid):
                 self.followers[aid] = self.make_follower(aid, self.actors[aid], spec)
                 self.followers[aid].stop_at = spec.get("stop_at_s")
+                self.followers[aid].timeline, self.followers[aid].timeline_frame = spec.get("timeline"), self.road_frame
                 if spec.get("speed_profile") and not spec.get("intercept"):
                     self.followers[aid].profile = spec["speed_profile"]
                 print(f"[motion] {aid}: route of {len(self.followers[aid].route)} waypoints" + (" (closed-loop cut-in)" if spec.get("intercept") else ""))
@@ -842,6 +853,34 @@ class SimSession:
             tel["ego_state"] = [round(float(x), 4) for x in st_vec]
         return tel
 
+    def _measured_tracks(self):
+        """Kinematic tracks, those of the crash vehicles up to the crash. Who hits a barrier does not take it away."""
+        ex = self.plan.get("expect") or {}
+        if ex.get("with") == "roadside":
+            return [a["kinematic_track"] for k, a in self.plan["agents"].items() if a.get("kinematic_track") and k not in ex["actors"]]
+        t_x = float(ex["time_s"]) if ex.get("type") == "collision" and ex.get("time_s") is not None else None
+        return [[q for q in a["kinematic_track"] if t_x is None or k not in (ex.get("actors") or []) or q[0] <= t_x]
+                for k, a in self.plan["agents"].items() if a.get("kinematic_track")]
+
+    def _check_barrier_contact(self, now, now_abs):
+        """The vehicle that is expected to hit a barrier is moved along its measured path, without a collision sensor: compare the bodies."""
+        ex = self.plan.get("expect") or {}
+        who = (ex.get("actors") or [None])[0]
+        if ex.get("with") != "roadside" or who not in self.actors or not self.actors[who].is_alive or now < 0.4:
+            return
+        if self.barriers is None:
+            self.barriers = [(b, b.get_location()) for b in self.world.get_actors(self.barrier_ids)]
+        car = self.actors[who]
+        at = car.get_location()
+        hit = next((b for b, p in self.barriers if math.hypot(p.x - at.x, p.y - at.y) < 7.0 and detect_obb_contact(car, b, margin=0.06)), None)
+        if hit is not None and not self.at_barrier:
+            yaw = car.get_transform().rotation.yaw
+            p = hit.get_location()
+            self.collisions.append({"t": round(now_abs, 2), "t_sim": round(now_abs - self.t0_abs[0], 2) if self.t0_abs[0] is not None else round(now, 2),
+                                    "actor": who, "other": "static.prop.barrier", "other_id": hit.id, "impulse": 250.0, "impulse_vec": None,
+                                    "ego_yaw": round(yaw, 1), "rel": [round(v, 2) for v in rel_in_frame(p.x - at.x, p.y - at.y, yaw)]})
+        self.at_barrier = hit is not None
+
     def _promote_kin_to_idm(self, k_aid, t_sim_cur, hazard=False):
         """Hand a kinematic background vehicle cleanly over to live CARLA IDM physics so it yields
         and stops smoothly behind an upstream crash or traffic hazard."""
@@ -851,8 +890,11 @@ class SimSession:
             return False
         kt_r = (self.pa.get(k_aid) or {}).get("kinematic_track") or []
         pose_r = sample_kinematic_track(kt_r, t_sim_cur)
-        if pose_r is None:
+        if pose_r is None or pose_r[3] < -0.1:              # whoever reverses does not drive into what is in front
             return False
+        wp = self.world.get_map().get_waypoint(carla.Location(pose_r[0], -pose_r[1], k_act.get_location().z), project_to_road=True)
+        if wp is not None and wp.transform.location.distance_2d(carla.Location(pose_r[0], -pose_r[1], 0.0)) > 0.5 * wp.lane_width + 0.5:
+            return False                                    # beside the lanes it does not follow them: it stays where it was measured
         try:
             k_act.set_simulate_physics(True)
             _, _, kh_d, ksp = pose_r
@@ -880,7 +922,7 @@ class SimSession:
         for aid_l, act_l in list(self.actors.items()):
             if not getattr(act_l, "is_alive", False) or not str(getattr(act_l, "type_id", "")).startswith("vehicle."):
                 continue
-            spd_l = self.kin_spd.get(aid_l, 0.0) if self.is_kinematic(aid_l) else act_l.get_velocity().length()
+            spd_l = abs(self.kin_spd.get(aid_l, 0.0)) if self.is_kinematic(aid_l) else act_l.get_velocity().length()
             fol_l = self.followers.get(aid_l)
             brk_cmd = fol_l.brk if fol_l is not None else 0.0
             str_cmd = fol_l.str if fol_l is not None else 0.0
@@ -906,8 +948,9 @@ class SimSession:
         # the crash site switch to live IDM physics so they smoothly brake and queue instead of driving on rails.
         if self.bg_physics_mode in ("hybrid", "idm") and self.first_hit is not None:
             crashed_locs = [
-                self.actors[k].get_location() for k in self.followers
-                if self.followers[k].crash_time is not None and k in self.actors and self.actors[k].is_alive
+                self.actors[k].get_location() for k in self.actors
+                if (k in self.kin_released and k not in self.idm_active or k in self.followers and self.followers[k].crash_time is not None)
+                and self.actors[k].is_alive
             ]
             for k_aid in [k for k in list(self.actors) if self.is_kinematic(k)]:
                 k_act = self.actors[k_aid]
@@ -927,6 +970,8 @@ class SimSession:
         for c_ev in new_colls_slice:
             hit_a = c_ev.get("actor")
             hit_b = self.id_of.get(c_ev.get("other_id"))
+            on_rails = {k: track_velocity(sample_kinematic_track(self.pa[k]["kinematic_track"], t_sim_cur) or (0.0, 0.0, 0.0, 0.0))
+                        for k in (hit_a, hit_b) if k and k in self.actors and self.is_kinematic(k)}
             for tgt_id, src_id in ((hit_b, hit_a), (hit_a, hit_b)):
                 if not tgt_id or tgt_id not in self.actors:
                     continue
@@ -934,7 +979,8 @@ class SimSession:
                     kt_h = self.pa[tgt_id]["kinematic_track"]
                     pose_h = sample_kinematic_track(kt_h, t_sim_cur) or (0.0, 0.0, 0.0, self.kin_spd.get(tgt_id, 0.0))
                     if release_kinematic_to_physics(self.actors[tgt_id], pose_h, hitter_actor=self.actors.get(src_id),
-                                                    impulse_vec=c_ev.get("impulse_vec"), carla_mod=carla):
+                                                    impulse_vec=c_ev.get("impulse_vec"), carla_mod=carla,
+                                                    hitter_vel=on_rails.get(src_id)):
                         self.kin_released[tgt_id] = t_sim_cur
                         print(f"[motion] physics handover: {tgt_id} released on contact with {src_id} at {t_sim_cur:.2f} s")
                 elif (self.pa.get(tgt_id) or {}).get("mode") == "static" and tgt_id not in self.static_hit and c_ev.get("other", "").startswith("vehicle"):
@@ -982,7 +1028,12 @@ class SimSession:
             if r_act is not None and r_act.is_alive:
                 try:
                     self.kin_spd[r_aid] = r_act.get_velocity().length()
-                    if t_sim_cur - t_rel >= 0.65:
+                    plan_r, go_on = self.pa.get(r_aid) or {}, None
+                    if t_sim_cur - t_rel >= 0.1 and t_sim_cur + BACK_S <= float(plan_r.get("measured_until") or -1.0):
+                        go_on = back_on_track(r_act, plan_r["kinematic_track"], t_sim_cur, carla)      # it was seen to drive on
+                    if go_on is not None:
+                        r_act.apply_control(go_on)
+                    elif t_sim_cur - t_rel >= 0.65:
                         r_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.55, hand_brake=False))
                 except Exception:
                     pass
@@ -993,11 +1044,16 @@ class SimSession:
                     s_act.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.55, hand_brake=False))
                 except Exception:
                     pass
+        for aid in [k for k in self.wheels if not self.is_kinematic(k)]:
+            self.wheels.pop(aid).release()                      # the physics has them now
         for aid in [k for k in list(self.actors) if self.is_kinematic(k)]:
             actor = self.actors[aid]
             if not actor.is_alive:
                 continue
             kt = self.pa[aid]["kinematic_track"]
+            if aid not in self.wheels:
+                self.wheels[aid] = SteeredWheels(actor, carla)
+            self.wheels[aid].update(kt, t_sim_cur, DT)
             pose = sample_kinematic_track(kt, t_sim_cur)
             if pose is None:
                 # Rule 1: never despawn vehicles mid-scenario; clamp smoothly to start/end pose with zero speed
@@ -1018,6 +1074,8 @@ class SimSession:
             wp = self.world.get_map().get_waypoint(carla.Location(kx, -ky, z_hint), project_to_road=True)
             z_road = (wp.transform.location.z + 0.05) if wp is not None else max(z_hint, self.kin_z.get(aid, 0.2))
             pitch = wp.transform.rotation.pitch if wp is not None else 0.0
+            if wp is not None and wp.transform.location.distance_2d(carla.Location(kx, -ky, 0.0)) > 0.5 * wp.lane_width + OFF_ROAD_M:
+                z_road, pitch = ground_height(self.world, kx, -ky, wp.transform.location.z, carla) + 0.05, 0.0      # on the grass
             if wp is not None:
                 w_rad = math.radians(wp.transform.rotation.yaw)
                 c_rad = math.radians(-kh_deg)
@@ -1112,6 +1170,7 @@ class SimSession:
                         closing = (vr.x - vl.x) * tf.x + (vr.y - vl.y) * tf.y
                         if ttc(ahead - CAR_LENGTH, closing) <= float(bt.get("ttc_s", 2.0)):
                             fol.stop_at = now
+            self._check_barrier_contact(now, now_abs)
             # Catch physical bumper contact between the expected collision pair on the exact tick it occurs
             # (UE5 Chaos physics can impart a glancing PIT torque 0.5+ s before sensor.other.collision fires).
             exp_chk = self.plan.get("expect") or {}
@@ -1124,6 +1183,8 @@ class SimSession:
                         aa, ab = self.actors[a_k], self.actors[b_k]
                         la, lb = aa.get_location(), ab.get_location()
                         ya, yb = aa.get_transform().rotation.yaw, ab.get_transform().rotation.yaw
+                        ea, eb = aa.bounding_box.extent, ab.bounding_box.extent
+                        nx, ny = contact_normal((la.x, la.y), ya, (ea.x, ea.y), (lb.x, lb.y), yb, (eb.x, eb.y))
                         self.collisions.append({
                             "t": round(now_abs, 2),
                             "t_sim": round(now_abs - self.t0_abs[0], 2) if self.t0_abs[0] is not None else round(now, 2),
@@ -1131,7 +1192,7 @@ class SimSession:
                             "other": getattr(ab, "type_id", "vehicle.car"),
                             "other_id": ab.id,
                             "impulse": 250.0,
-                            "impulse_vec": [0.0, 0.0, 0.0],
+                            "impulse_vec": [round(250.0 * nx, 1), round(250.0 * ny, 1), 0.0],
                             "ego_yaw": round(ya, 1),
                             "rel": [round(v, 2) for v in rel_in_frame(lb.x - la.x, lb.y - la.y, ya)],
                             "other_yaw": round(yb, 1),
@@ -1145,7 +1206,7 @@ class SimSession:
                             f_.crash_time = c["t"]
             for aid, fol in self.followers.items():
                 if aid in self.started and fol.v.is_alive:
-                    fol.v.apply_control(fol.control([a for k, a in self.actors.items() if k != aid and a.is_alive], DT, now_abs, now))
+                    self._drive(aid, fol, now_abs, now)
             if self.is_controlled and self.smart_target_id in self.actors and self.actors[self.smart_target_id].is_alive and self.ctrl_policy is not None:
                 c_actor = self.actors[self.smart_target_id]
                 prev_c = (self.ctrl_adapter.prev_steer, self.ctrl_adapter.prev_throttle, self.ctrl_adapter.prev_brake)
@@ -1212,7 +1273,7 @@ class SimSession:
                     except Exception:
                         pass
             self.tick += 1
-            self.recorder.record(self.tick * DT, self.actors, speed_overrides=self.kin_spd)
+            self.recorder.record(self.tick * DT, self.actors, speed_overrides={k: abs(v) for k, v in self.kin_spd.items()})
             alive = {k: a.get_location() for k, a in self.actors.items() if a.is_alive}
             ks = sorted(alive)
             for ia in range(len(ks)):
@@ -1229,6 +1290,8 @@ class SimSession:
                     or c["other"].startswith("static.prop")]
             exp = self.plan.get("expect") or {}
             exp_pair = set(exp.get("actors", [])) if exp.get("type") in ("collision", "near_miss") and len(exp.get("actors", [])) == 2 else None
+            if exp.get("with") == "roadside":
+                hits = []                                       # it goes on: what the vehicle does after the barrier was measured too
             if exp_pair is not None:
                 # the run ends 1.5 s after the expected event; other collisions are recorded but do not end it
                 hits = [c for c in self.collisions if {c["actor"], self.id_of.get(c["other_id"])} == exp_pair]
@@ -1304,7 +1367,7 @@ class SimSession:
             hold_printed = len(self.collisions)
             for aid, fol in self.followers.items():
                 if aid in self.started and fol.v.is_alive:
-                    fol.v.apply_control(fol.control([a for k, a in self.actors.items() if k != aid and a.is_alive], DT, hold_now_abs, hold_now))
+                    self._drive(aid, fol, hold_now_abs, hold_now)
             if self.is_controlled and self.smart_target_id in self.actors and self.actors[self.smart_target_id].is_alive:
                 self.actors[self.smart_target_id].apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.6))
             try:

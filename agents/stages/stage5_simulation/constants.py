@@ -6,6 +6,7 @@ DT = 0.05
 MAX_CONTACTS = 200      # contacts kept in the result (all of them are counted in contacts_total)
 LANE_WIDTH = 3.5
 CAR_LENGTH = 4.8
+OFF_ROAD_M = 3.5        # further than this beside its lane (the paved shoulder) a vehicle stands on the ground, not on the road
 
 # Realistic Unreal static mesh candidates per detected roadside barrier style (CARLA 1.0).
 # Never falls back to wooden construction sawhorses (SM_StreetBarrier).

@@ -77,7 +77,8 @@ def arrival_times(pts_xy, speed_profile, target_idx, v_init_ms=None):
                 spd = max(v_des, spd - DEC * dt_step)
             else:
                 spd = min(v_des, spd + ACC * dt_step)
-            spd = max(spd, 2.0)
+            # it creeps to the target at the least, except while the profile lets it stand or go slower than that
+            spd = max(spd, min(2.0, _prof_v(t_acc)) if speed_profile and t_acc < speed_profile[-1][0] else 2.0)
             step_d = spd * dt_step
             if step_d >= rem:
                 t_acc += rem / spd

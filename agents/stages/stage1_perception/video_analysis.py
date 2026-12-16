@@ -235,11 +235,13 @@ def start_model(st):
     return True
 
 
-NO_CRASH = 0.35              # the best moment of a video without a crash scores less (0.23); crashes score 0.5 and more
+NEARLY = 0.4                 # a second moment that scores this share of the best one is looked at too
+NO_CRASH = 0.35              # a best moment that scores less does not stand out (0.23 in a video without a crash, 0.5 and more with one)
 
 
 def find_crash_moment(st):
-    """Locate t_crash first (hybrid physical + coarse-to-fine decision sweep)."""
+    """The moment that stands out most (hybrid physical + coarse-to-fine decision sweep). What happens there, and whether anything does, is
+    decided afterwards (event_evidence)."""
     from agents.stages.stage1_perception import road_probes
     # Step 2: Locate t_crash FIRST (hybrid physical + coarse-to-fine decision sweep)
     st.t_crash = st.how = None
@@ -278,17 +280,16 @@ def find_crash_moment(st):
                     aft_jump = max(0.0, aft - base_aft)
                     score_cache[k] = _fine_score(imp, cut, aft_jump, _phys_near(k))
                 return score_cache[k]
-            st.t_crash, sc = road_probes.refine_crash_time(cands, cached_win, span=0.8, step=0.2)
+            best = sorted((road_probes.refine_crash_time([c], cached_win, span=0.8, step=0.2) for c in cands), key=lambda r: -r[1])
+            st.t_crash, sc = best[0]
+            st.other_moments = [q for q, s in best[1:] if s >= NEARLY * sc]
             st.how = "hybrid fine search around %s, score %.2f" % (cands, sc)
-            if st.t_crash is not None and sc < NO_CRASH:
-                log("no crash in this video: the best moment, %.1f s, scores only %.2f" % (st.t_crash, sc))
-                st.t_crash, st.assume_crash = None, False
-                st.t_stages["crash_search"] = time.time() - ts
-                return
+            st.crash_score = sc
         if st.t_crash is None:
             st.t_crash, st.how = pick_crash_time(scores, st.dur)
+        st.contact_score = max((float(s.get("contact", 0.0)) for s in scores if abs(float(s["t"]) - st.t_crash) <= 1.1), default=0.0)
         st.t_stages["crash_search"] = time.time() - ts
-        log("crash moment %.1f s (%s)" % (st.t_crash, st.how))
+        log("the moment that stands out: %.1f s (%s)" % (st.t_crash, st.how))
 
 
 def read_hud_speeds(st):

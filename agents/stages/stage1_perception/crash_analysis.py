@@ -258,6 +258,63 @@ def analyse_crash_window(video, t_crash, duration, roads=None, fps=5.0, span=1.4
 
 # ----------------------------------------------------------------------------------------- phase 1 stage steps
 
+def recognise_event(st):
+    """What happened at the moment that stands out, if anything (event_evidence): sets st.event and the time of the event, or takes it back."""
+    from agents.stages.stage1_perception import event_evidence, vehicle_classifier, vehicle_tracks, visual_odometry
+    if st.t_crash is None:
+        st.assume_crash = False
+        return
+    ts = time.time()
+    hw = st.frame_hw_yolo or (540, 960)
+
+    def types_of(ids):
+        tracks = []
+        for i in ids:
+            obs = st.raw_all[i]
+            names = [vehicle_tracks.COCO_TO_VTYPE.get(int(o.get("cls", 2)), "car") for o in obs]
+            if max(set(names), key=names.count) in ("truck", "bus"):        # a pickup is a truck for the detector, but half as high
+                tracks.append({"id": i, "type": "truck", "frames": obs, "n_obs": len(obs), "coco_counts": {n: names.count(n) for n in set(names)}})
+        vehicle_classifier.classify_all_tracks(tracks, video=st.video, crops_map=st.crops_map, frame_hw=hw)
+        st.size_types.update({t["id"]: t["type"] for t in tracks})
+        return dict(st.size_types)
+
+    def pan_of(t0, t1):
+        boxes = [(o["t"], o["box"]) for obs in (st.raw_all or {}).values() for o in obs if t0 - 0.2 <= o["t"] <= t1 + 0.2]
+        return visual_odometry.camera_turn(st.video, t0, t1, hw[1], (0.30 * hw[0], 0.55 * hw[0]),
+                                           lambda t: [b for q, b in boxes if abs(q - t) < 0.08])
+    st.event = event_evidence.recognise(st.video, st.dur, st.t_crash, st.crash_score, st.raw_all, hw, contact=st.contact_score,
+                                        types_of=types_of, pan_of=pan_of, others=st.other_moments)
+    _save(st.event, os.path.join(st.out, "event_evidence.json"))
+    log("event: %s%s at %.1f s: %s" % (st.event["type"], " with " + st.event["with"] if st.event["with"] else "", st.event["time_s"], st.event["why"]))
+    if st.event["type"] == "none":
+        st.t_crash, st.assume_crash = None, False
+    else:
+        st.t_crash = st.event["time_s"]
+    st.t_stages["event"] = time.time() - ts
+
+
+def _seen_vehicle(st, ids, t):
+    """{"type", "color", "approach", "distance_m", "track_id", "track_ids"} of a vehicle of the event that was followed as raw tracks `ids`."""
+    from agents.stages.stage1_perception import event_evidence, vehicle_classifier
+    raw = {i: st.raw_all[i] for i in ids}
+    bs = event_evidence.bodies(raw, st.frame_hw_yolo)
+    names = []
+    best = max(ids, key=lambda i: len(raw[i]))
+    track = {"id": best, "type": bs[best]["type"], "frames": raw[best], "n_obs": len(raw[best])}
+    vehicle_classifier.classify_all_tracks([track], video=st.video, crops_map=st.crops_map, frame_hw=st.frame_hw_yolo)
+    for o in sorted((o for i in ids for o in raw[i]), key=lambda o: -(o["box"][3] - o["box"][1]))[:15]:
+        if o.get("color"):
+            names.append(o["color"])
+    bs = event_evidence.bodies(raw, st.frame_hw_yolo, types={i: track["type"] for i in ids})
+    rows = sorted((q, x, z) for i in ids for q, x, z in zip(bs[i]["t"], bs[i]["x"], bs[i]["z"]) if t - 8.0 <= q <= t + 0.3) or [(t, 0.0, 15.0)]
+    x0, x1 = rows[0][1], rows[-1][1]
+    side = "left" if x0 < -1.8 else ("right" if x0 > 1.8 else None)
+    moved_in = side and (x1 - x0) * (1.0 if side == "left" else -1.0) > 2.0
+    approach = "merging_from_%s" % side if moved_in else ("ahead_%s" % side if side else "ahead_driving")
+    return {"type": track["type"], "type_confidence": track.get("type_confidence"), "approach": approach, "speed": "fast",
+            "color": track.get("color") or (max(set(names), key=names.count) if names else None),
+            "distance_m": round(max(float(rows[0][2]), 5.0), 1), "track_id": int(best), "track_ids": [int(i) for i in ids]}
+
 def track_vehicles_3d(st):
     """Crash-anchored backward 3D vehicle tracking and sightline occluders."""
     from agents.stages.stage1_perception import vehicle_tracker
@@ -271,7 +328,16 @@ def track_vehicles_3d(st):
             st.video, st.t_crash, st.dur, roads=st.roads, ego_motion=st.ego_motion, edges=st.edges,
             yellow_left=st.yellow_left, yellow_px=st.yellow_px, ego_speed_kmh=ego_spd_est,
             raw_tracks=st.active_raw, frame_hw=st.frame_hw_yolo, crops_map=st.crops_map,
+            pair=(st.event or {}).get("with") == "vehicle",
         )
+        ids = (st.event or {}).get("ids") or []
+        own_pair = st.tracked and st.tracked.get("second_vehicle") and st.tracked.get("ego_involved") is False
+        if st.tracked and st.event and st.event["with"] != "ego" and ids and not own_pair:
+            seen = [_seen_vehicle(st, i, st.t_crash) for i in ids]
+            used = {j for i in ids for j in i}
+            st.tracked.update({"ego_involved": False, "first_vehicle": seen[0], "second_vehicle": seen[1] if len(seen) > 1 else None,
+                               "from_evidence": True,
+                               "background_actors": [a for a in st.tracked["background_actors"] if a.get("track_id") not in used]})
         st.t_stages["vehicle_tracker"] = time.time() - ts_tr
         _save(st.tracked, os.path.join(st.out, "tracked_vehicles.json"))
 
@@ -281,8 +347,20 @@ def analyse_crash(st):
     from agents.stages.stage1_perception.vehicle_types import merge_vehicle_type
     log("analysing VFR frames around the crash moment")
     ts = time.time()
+    met = (st.event or {}).get("with") or "ego"
+    if st.tracked and st.tracked.get("from_evidence"):
+        one, two = st.tracked["first_vehicle"], st.tracked["second_vehicle"]
+        st.crash = {"collision": st.event["type"] == "collision", "ego_involved": False, "with": met, "first_vehicle": one, "second_vehicle": two,
+                    "description": "a %s %s %s" % (one.get("color") or "", one["type"], "hits the side of the road" if two is None
+                                                   else "and a %s %s" % (two.get("color") or "", two["type"]))}
+        st.cerr = None
+        _save({"t_crash": st.t_crash, "found_by": st.how, "frame_times": [], "vfr_count": len(st.vfr_times), "answer": st.crash, "error": None},
+              os.path.join(st.out, "crash_window.json"))
+        return
     st.crash, st.cerr, ctimes = analyse_crash_window(st.video, st.t_crash, st.dur, roads=st.roads)
     st.t_stages["crash_window"] = time.time() - ts
+    if st.crash and st.event:
+        st.crash["collision"] = st.event["type"] == "collision"
     if st.crash and st.tracked:
         if st.tracked.get("ego_involved") is False and st.tracked.get("second_vehicle"):
             st.crash = dict(st.crash)

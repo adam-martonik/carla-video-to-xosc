@@ -193,17 +193,67 @@ class EveryRoad(unittest.TestCase):
             for ln in road_map["lanes"]:
                 lanes.setdefault(ln["road"].lstrip("-"), []).append(ln)
             z = lambda r, s: min(((abs(road.frame.to_sd(*p[:2])[0] - s0 - s), p[2]) for ln in lanes[r] for p in ln["line"]))[1]
-            self.assertGreater(z("main2", 330), 5.0)                # the ramp climbs, the highway stays low
-            self.assertLess(z("branch", 330), 1.0)
+            self.assertGreater(z("main2", 360), 5.0)                # the ramp climbs, the highway stays where it is
+            for s in (200, 250, 330, 360):
+                self.assertLess(z("branch", s), 0.2)
             for r in ("main1", "main2", "branch"):                  # level around the split: see _height in stage 3
                 for ln in lanes[r]:
                     near = [p[2] for p in ln["line"] if abs(road.frame.to_sd(*p[:2])[0] - s0 - 185.0) < 11.0]
                     self.assertLess(max(near) - min(near), 0.03, r)
             over, beside = (set(), set())
-            for name, hits in (("over1", over), ("over2", beside)):
+            for name, hits in (("over1", over), ("j1_arm1", beside)):
                 for ln in lanes[name]:
                     hits.update(1 if road.frame.to_sd(*p[:2])[1] > -3 * road.W else -1 for p in ln["line"])
-            self.assertEqual((over, beside), ({1, -1}, {1}))         # the second bridge crosses only the highway
+            self.assertEqual((over, beside), ({1, -1}, {1}))         # the second bridge crosses only the highway ...
+            ramp = z("main2", 330)
+            self.assertTrue(all(abs(p[2] - ramp) < 0.5 for ln in lanes["j1_arm1"] for p in ln["line"]))     # ... and leads to the ramp
+            ends = [c["to"].rsplit("_", 1)[0] for ln in lanes["j1_arm1"] for c in ln["next"]]
+            self.assertIn("main3", ends)
+
+    def test_a_bridge_at_another_height_than_the_ego_road_does_not_meet_it(self):
+        for height, z_want in ((10.0, 10.4), (5.0, None)):
+            spec = spec_for("ramp_beside_bridge")
+            spec["road"]["features"][1].update(height_m=height, angle_deg=120)
+            with tempfile.TemporaryDirectory() as out:
+                road_map, _, _ = build(spec, out)
+            ids = {ln["road"].lstrip("-") for ln in road_map["lanes"]}
+            self.assertEqual("over2" in ids, z_want is not None)
+            if z_want is not None:                                  # its height counts from the highway, which stays level while the ramp climbs
+                zs = [p[2] for ln in road_map["lanes"] if ln["road"].lstrip("-") == "over2" for p in ln["line"]]
+                self.assertAlmostEqual(sum(zs) / len(zs), z_want, delta=0.6)
+
+    def test_a_ramp_that_reaches_the_height_behind_the_bridge_meets_it_there(self):
+        spec = spec_for("ramp_beside_bridge")
+        spec["road"]["features"][1].update(at_m=255.0, height_m=7.0, angle_deg=95, reach_m=55.0)
+        spec["road"]["elevation_profile"] = [[0, 0], [185, 0], [272.5, 7], [420, 7]]
+        with tempfile.TemporaryDirectory() as out:
+            road_map, _, _ = build(spec, out)
+        road = MapRoad(road_map)
+        lanes = {}
+        for ln in road_map["lanes"]:
+            lanes.setdefault(ln["road"].lstrip("-"), []).append(ln)
+        self.assertIn("j1_arm1", lanes)
+        self.assertTrue(any("j1_arm1" in n["to"] for ln in lanes["main2"] for n in ln["next"]))
+        sd = [road.frame.to_sd(*p[:2]) + (p[2],) for ln in lanes["j1_arm1"] for p in ln["line"]]
+        z0 = max(p[2] for ln in lanes["main1"] for p in ln["line"])
+        self.assertTrue(all(abs(z - z0 - 7.0) < 0.5 for _, _, z in sd))
+        (span,) = road_map["road_plan"]["open_spans"]
+        away = [road.frame.to_sd(x, y)[1] for x, y, _ in span["line"]]
+        self.assertEqual(span["road"], "j1_arm1")
+        self.assertTrue(5.0 < min(away) < 15.0 and 50.0 < max(away) < 60.0, (min(away), max(away)))
+        far = [s - road.start_s for s, d, _ in sd if d > 150.0]     # the bridge itself stands where it was measured
+        self.assertAlmostEqual(sum(far) / len(far), 255.0, delta=25.0)
+        ramp = max(lanes["main2"][0]["line"], key=lambda p: p[2])
+        steep = [(b[2] - a[2]) / max(math.dist(a[:2], b[:2]), 0.1) for a, b in zip(lanes["main2"][0]["line"], lanes["main2"][0]["line"][1:]) if math.dist(a[:2], b[:2]) > 2.0]
+        self.assertLess(max(steep), 0.11)
+        self.assertGreater(ramp[2] - z0, 6.0)
+
+    def test_a_bridge_behind_the_event_is_no_junction_of_the_case(self):
+        spec = spec_for("ramp_beside_bridge")
+        with tempfile.TemporaryDirectory() as out:
+            road_map, plan, _ = build(spec, out)
+        j = [j for j in road_map["junctions"] if j["id"] == "j1"]
+        self.assertEqual([x["crossing"] for x in j], [False])
 
     def test_the_oncoming_lanes_stay_with_the_left_road(self):
         with tempfile.TemporaryDirectory() as out:

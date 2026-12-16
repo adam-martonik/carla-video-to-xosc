@@ -59,6 +59,16 @@ class TestRecorder(unittest.TestCase):
         self.assertEqual(len(data["actors"]["a"]["samples"]), 1)
 
 
+class TestReversing(unittest.TestCase):
+    def test_a_reversing_car_keeps_facing_forwards(self):
+        rec = recording()
+        rec["actors"]["v2"]["samples"] = [[round(i * 0.05, 3), 40.0 - 3.0 * i * 0.05, 1.75, 0.2, 0.0, 3.0] for i in range(100)]
+        sc, _ = xosc_export.build_scenario(rec, {"ego": "v1"})
+        e = next(q for q in sc["entities"] if q["name"] == "v2")
+        self.assertLess(e["x"][-1], e["x"][0] - 12.0)
+        self.assertTrue(all(abs(math.cos(h) - 1.0) < 0.02 for h in e["h"]), e["h"][::10])
+
+
 class TestCropTime(unittest.TestCase):
     def test_none_without_a_collision(self):
         self.assertIsNone(xosc_export.crop_time({"events": []}, {}))

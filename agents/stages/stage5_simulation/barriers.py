@@ -42,10 +42,25 @@ def barrier_offsets(road_plan, s=None):
     return out
 
 
+def split_of(road_plan):
+    """(distance s, side) at which a road of its own leaves the ego road in a road network, or None. Other plans describe it as "fork"."""
+    plan = road_plan or {}
+    if plan.get("fork") or not plan.get("lane_lines"):
+        return None
+    return next(((float(sc["s0"]), sc["branch"].get("side")) for sc in plan.get("sections") or [] if sc.get("branch")), None)
+
+
 def gore_barrier_specs(road_plan, s):
     """Optional gore divider barrier offset (d, z_hint) between the ego road and a diverging branch once lateral separation
     exceeds safe clearance (>= 3.2 m), or None before clearance is reached."""
     fork = (road_plan or {}).get("fork")
+    split = split_of(road_plan)
+    if split and s is not None and s >= split[0]:
+        lw, out = lane_width(road_plan), 1.0 if split[1] == "left" else -1.0
+        sc = next((x for x in road_plan["sections"] if s < float(x["s1"])), road_plan["sections"][-1])
+        edge = -int(sc["m"]) * lw if split[1] == "left" else -(int(sc["m"]) + int(sc["n"])) * lw
+        gap = lane_gap(road_plan, *RoadFrame(road_plan["centerline"]).to_xy(s, edge + out * 1.6), 0.0)
+        return (edge + out * 0.7, 0.2) if gap is None or gap >= 1.5 else None
     if not fork or s is None or s < float(fork.get("s_b", 1e9)):
         return None
     div_d, _ = _fork_disp(fork, s)
@@ -136,13 +151,25 @@ def _prepare_barrier_blueprint(bp_lib, style, world=None):
     return None
 
 
-def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None):
-    """Spawn realistic concrete Jersey barriers or metal guardrails along road edges marked 'barrier'
+def driven_through(tracks, x, y, heading, half_len):
+    """Whether a vehicle drives where a barrier segment at (x, y) would stand. tracks: kinematic tracks [[t, x, y, heading, speed]]."""
+    c, s = math.cos(math.radians(heading)), math.sin(math.radians(heading))
+    for rows in tracks or ():
+        for q in rows:
+            dx, dy = q[1] - x, q[2] - y
+            if abs(dx * c + dy * s) < half_len + 2.4 and abs(-dx * s + dy * c) < 1.3:
+                return True
+    return False
+
+
+def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None, tracks=()):
+    """tracks: where vehicles were measured; no barrier stands in their way.
+    Spawn realistic concrete Jersey barriers or metal guardrails along road edges marked 'barrier'
     (plus gore dividers on diverging forks when barriers are enabled). Skips spawning when style is 'none'
     or no realistic mesh is available — never spawns wooden construction sawhorses."""
     import carla
     offsets = barrier_offsets(road_plan)
-    fork = (road_plan or {}).get("fork")
+    fork, split = (road_plan or {}).get("fork"), split_of(road_plan)
     if (not offsets and not fork) or not (road_plan or {}).get("centerline"):
         return 0, 0
     frame = RoadFrame(road_plan["centerline"])
@@ -155,12 +182,14 @@ def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None):
             bp_cache[style] = _prepare_barrier_blueprint(bp_lib, style, world=world)
         return bp_cache[style]
 
-    def _place(s_, d, bp_spec, z_hint=0.0):
+    def _place(s_, d, bp_spec, z_hint=0.0, room=1.0):
         nonlocal placed, failed
         bp, _, yaw_off, z_off = bp_spec
         x, y = frame.to_xy(s_, d)
         gap = lane_gap(road_plan, x, y, z_hint)
-        if gap is not None and gap < 1.0:             # another road joins or crosses here
+        if gap is not None and gap < room:            # another road joins or crosses here
+            return
+        if driven_through(tracks, x, y, frame.heading(s_), 0.5 * bp_spec[1]):
             return
         z_use = z_hint + z_off
         if cmap is not None:
@@ -188,6 +217,8 @@ def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None):
         line_step = float(step) if step is not None else bp_spec[1]
         s_ = 0.0
         while s_ <= frame.length:
+            if split and s_ >= split[0] and split[1] == side_name:      # the other road is on this side: see the gore below
+                break
             here = barrier_offsets(road_plan, s_)
             d = here[i] if len(here) == len(offsets) else offsets[i]
             z_hint = 0.0
@@ -197,15 +228,15 @@ def spawn_barriers(world, bp_lib, road_plan, spawned_ids, step=None):
                     z_hint = z_br
             _place(s_, d, bp_spec, z_hint)
             s_ += line_step
-    if fork:
+    if fork or (split and offsets):
         gore_style = resolve_barrier_style(road_plan, "gore")
         bp_gore = _get_spec(gore_style)
         if bp_gore is not None:
             gore_step = float(step) if step is not None else bp_gore[1]
-            s_ = float(fork["s_b"])
+            s_ = float(fork["s_b"]) if fork else split[0]
             while s_ <= frame.length:
                 gb = gore_barrier_specs(road_plan, s_)
                 if gb is not None:
-                    _place(s_, gb[0], bp_gore, max(0.0, gb[1] - 0.2))
+                    _place(s_, gb[0], bp_gore, max(0.0, gb[1] - 0.2), room=1.0 if fork else 0.6)
                 s_ += gore_step
     return placed, failed

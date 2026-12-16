@@ -134,6 +134,49 @@ def estimate_ego_vo(video, t0, t1, fov_deg=100.0, cam_height_m=1.35, vy_frac=0.4
     }
 
 
+def camera_turn(video, t0, t1, width, rows, boxes_at=None):
+    """pan(t): how far (px, in a picture `width` px wide) what is far away moved to the right since t0, because the camera turned. Points near the
+    horizon (rows: from, to) are followed from frame to frame; what is far away moves together, near things and vehicles do not."""
+    from agents.stages.stage1_perception import lane_lines
+    crop = lane_lines._video_crop(video)
+    cap = cv2.VideoCapture(video)
+    times, moved, prev = [float(t0)], [0.0], None
+    win = {"winSize": (31, 31), "maxLevel": 4}
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        i = int(max(t0, 0.0) * fps)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        while i / fps <= t1:
+            ok, img = cap.read()
+            if not ok:
+                break
+            if crop is not None:
+                img = img[crop[0]:crop[1], crop[2]:crop[3]]
+            g = cv2.cvtColor(cv2.resize(img, (width, int(round(img.shape[0] * width / img.shape[1])))), cv2.COLOR_BGR2GRAY)
+            if prev is not None:
+                step = 0.0
+                mask = np.zeros_like(g)
+                mask[max(int(rows[0]), 0):int(rows[1])] = 255
+                for b in (boxes_at(i / fps) if boxes_at else ()):
+                    mask[max(int(b[1]) - 6, 0):int(b[3]) + 6, max(int(b[0]) - 6, 0):int(b[2]) + 6] = 0
+                p = cv2.goodFeaturesToTrack(prev, 300, 0.01, 8, mask=mask)
+                if p is not None:
+                    q, s1, _ = cv2.calcOpticalFlowPyrLK(prev, g, p, None, **win)
+                    back, s2, _ = cv2.calcOpticalFlowPyrLK(g, prev, q, None, **win)
+                    good = (s1[:, 0] > 0) & (s2[:, 0] > 0) & (np.abs(back - p).max(axis=(1, 2)) < 1.0)
+                    d = (q - p)[good][:, 0]
+                    if len(d) >= 6:
+                        dist = np.hypot(d[:, None, 0] - d[None, :, 0], d[:, None, 1] - d[None, :, 1])
+                        step = float(np.median(d[dist[(dist < 1.5).sum(axis=1).argmax()] < 2.0][:, 0]))
+                times.append(i / fps)
+                moved.append(moved[-1] + step)
+            prev = g
+            i += 1
+    finally:
+        cap.release()
+    return lambda t: float(np.interp(t, times, moved))
+
+
 def elevation_profile_from_vo(vo, speeds_ms, road_grade_hint="flat", total_len_m=300.0, depth_grade=None):
     """Integrate smoothed road pitch into an elevation profile `[[s_m, z_m], ...]` sampled every 20 m.
     Anchored cleanly to VLM `road_grade_hint` ('flat' | 'uphill' | 'downhill' | 'overpass_ramp') and

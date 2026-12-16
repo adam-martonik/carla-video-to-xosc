@@ -555,18 +555,125 @@ def elevation_ratio(cam, box, vtype, y_bottom=None, z_range=(8.0, 45.0)):
     return g[1] / z_size
 
 
+SIZE_NOISE = 0.05             # of the height of a box
+CUT_NOISE = 0.10              # ... more when the side of the picture cuts the vehicle: what is left may be its lower end
+DEPTH_OFF = 0.35              # a depth map this far from two measures that agree is not used
+
+
+def without_reflections(raw, y_bottom):
+    """Raw detections without those on the ego car's own bonnet, which begins at y_bottom: the lights of the car ahead shine on it and look like a
+    small car. Of a vehicle in front of the bonnet, at least a quarter is seen above it."""
+    if y_bottom is None:
+        return raw
+    out = {tid: [o for o in obs if o["box"][1] < y_bottom - 0.25 * (o["box"][3] - o["box"][1])] for tid, obs in (raw or {}).items()}
+    return {tid: obs for tid, obs in out.items() if obs}
+
+
+def horizon_error(raw, cam, y_bottom=None, vy_at=None):
+    """err(t): how far (px) the horizon is typically off around video time t, from the vehicles: their height in the picture says how far away
+    they are, and so where the horizon is. None without enough of them."""
+    rows = []
+    y_lim = (y_bottom - 2) if y_bottom is not None else (cam.h - 4)
+    for obs in (raw or {}).values():
+        for o in obs:
+            x1, y1, x2, y2 = o["box"]
+            vt = COCO_TO_VTYPE.get(int(o.get("cls", 2)), "car")
+            if vt != "car" or x1 < 4 or x2 > cam.w - 4 or y1 < 4 or y2 >= y_lim or y2 - y1 < 16:
+                continue
+            vy = vy_at(o["t"]) if vy_at is not None else cam.vy
+            rows.append((float(o["t"]), (y2 - vy) - cam.H * (y2 - y1) / float(spec_for(vt)["height_m"])))
+    if len(rows) < 20:
+        return None
+    rows = np.array(sorted(rows))
+
+    def err(t):
+        e = rows[np.abs(rows[:, 0] - t) <= 1.0, 1]
+        return float(np.sqrt(np.mean(np.clip(e if len(e) >= 5 else rows[:, 1], -150.0, 150.0) ** 2)))
+    return err
+
+
+def body_offset(cam, box, z_near, vtype, side):
+    """Metres to the right of the camera at which the middle of a vehicle is. Seen from behind (or in front) beside the camera, the box also
+    holds its long side: only the outer edge belongs to the near end, whose distance z_near is."""
+    x1, x2 = float(box[0]), float(box[2])
+    mid = (0.5 * (x1 + x2) - cam.vx) * z_near / cam.f
+    half = 0.5 * float(spec_for(canonical_type(vtype, "car"))["width_m"])
+    if side or abs(mid) < half:
+        return mid
+    if mid < 0.0:
+        return (x1 - cam.vx) * z_near / cam.f + half if x1 >= 4.0 else min((x2 - cam.vx) * z_near / cam.f - half, mid)
+    return (x2 - cam.vx) * z_near / cam.f - half if x2 <= cam.w - 4.0 else max((x1 - cam.vx) * z_near / cam.f + half, mid)
+
+
+def middle_when_cut(cam, box, z_near, vtype):
+    """(X, Z) of the middle of a vehicle that drives along the road and is cut by the left or right side of the picture, or None. Beside the
+    camera its near end leaves the picture first, and the lowest point that is left, z_near ahead, is somewhere along its side: how long
+    that side is in the picture says where its far end is, and the middle is half a vehicle length back from there."""
+    x1, x2 = float(box[0]), float(box[2])
+    left, right = x1 < 4.0 and x2 < cam.vx - 1.0, x2 > cam.w - 4.0 and x1 > cam.vx + 1.0
+    if left == right:
+        return None
+    far_px, edge_px = (cam.vx - x2, cam.vx - x1) if left else (x1 - cam.vx, x2 - cam.vx)
+    half_len, half_wid = HALF_LEN.get(canonical_type(vtype, "car"), 2.4), 0.5 * float(spec_for(canonical_type(vtype, "car"))["width_m"])
+    z_far = min(z_near * edge_px / far_px, z_near + 2.0 * half_len)
+    # Across the road: its corners are round and it may stand turned a little, so the inner edge is, on average, the middle of that side.
+    x = far_px * 0.5 * (z_near + z_far) / cam.f + half_wid
+    return (-x if left else x), z_far - half_len
+
+
+def mark_covered(raw):
+    """Marks the detections ("covered") that another vehicle, closer to the camera, hides towards the middle of the picture: their inner
+    edge is not the end of the vehicle."""
+    at = {}
+    for tid, obs in (raw or {}).items():
+        for o in obs:
+            at.setdefault(round(float(o["t"]), 3), []).append((tid, o["box"]))
+    for tid, obs in (raw or {}).items():
+        for o in obs:
+            x1, y1, x2, y2 = o["box"]
+            o["covered"] = any(k != tid and b[3] > y2 and b[1] < y2 and (b[0] - 8.0 < x2 < b[2] or b[0] < x1 < b[2] + 8.0)
+                               for k, b in at[round(float(o["t"]), 3)])
+
+
+SIZE_CONTRADICTS = 1.8      # a vehicle does not seem to grow or shrink by this much
+
+
+def distance_from_size(pts, cam, vtype, max_z=MAX_TRACK_Z_M):
+    """Distances that contradict the size in the picture are replaced by what the size says, in place. A vehicle that becomes smaller goes away.
+    Where the road climbs or falls (an embankment, the far side of a roundabout), the row in which it stands says something else."""
+    whole = [p["Z"] * (p["box"][3] - p["box"][1]) for p in pts
+             if p["box"][0] > 4.0 and p["box"][1] > 4.0 and p["box"][2] < cam.w - 4.0 and p["box"][3] < cam.h - 4.0]
+    k = len(whole) // 3
+    if k < 3:
+        return False
+    parts = [float(np.median(whole[i * k:(i + 1) * k])) for i in range(3)]
+    if max(parts) < SIZE_CONTRADICTS * min(parts):
+        return False
+    ct = canonical_type(vtype, "car")
+    for p in pts:
+        b = p["box"]
+        side = (b[2] - b[0]) / max(b[3] - b[1], 1.0) >= SIDE_VIEW_AR
+        z = cam.f * float(spec_for(ct)["height_m"]) / max(b[3] - b[1], 4.0) + (0.9 if side else HALF_LEN.get(ct, 2.4))
+        z = min(z, max_z)
+        x = p["X"] * z / max(p["Z"], 0.5)
+        p["s"], p["d"] = p["s"] + z - p["Z"], p["d"] - (x - p["X"])
+        p["X"], p["Z"], p["meas_std"] = round(x, 2), round(z, 2), round(max(p["meas_std"], 0.12 * z), 3)
+    return True
+
+
 def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at=None, s_ego=None,
-                               max_z=MAX_TRACK_Z_M, vy_at=None, depth_scale=1.0):
+                               max_z=MAX_TRACK_Z_M, vy_at=None, depth_scale=1.0, horizon_err=None, size_type=None):
     """Two-pass calibrated projection for a track's observations:
       Pass 1: clean ground-contact points establish empirical physical height/width anchors (k_h, k_w)
               using per-frame stabilized vanishing point `(vx(t), vy(t))` and instance mask wheel bottom when present.
       Pass 2: fuses metric monocular depth (`z_depth`, when annotated by `depth_geom`) with ground-plane depth
               via inverse-variance weighting, and handles hood-clipped boxes via metric depth or scale-anchored size.
-    Returns (pts_list, ratios, phys_height_m, phys_width_m).
+    Where the horizon is known only roughly (horizon_err, e.g. a camera in the hand), the height of the vehicle in the picture counts more than
+    the row in which it stands. Returns (pts_list, ratios, phys_height_m, phys_width_m).
     """
     from agents.stages.stage1_perception import depth_geom
     cam_local = copy.copy(cam)
-    ct = canonical_type(vtype, "car")
+    ct = canonical_type(size_type or vtype, "car")
     h_prior = float(spec_for(ct)["height_m"])
     ratios, kh_vals, kw_vals = [], [], []
     clean_hits = {}
@@ -606,7 +713,18 @@ def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at
     phys_w = round(float(np.median(kw_vals)), 3) if len(kw_vals) >= 2 else None
     h_anchor = max(0.65 * h_prior, min(1.60 * h_prior, phys_h)) if phys_h is not None else None
     w_anchor = phys_w
+    # its height: what its type says, and what the ground says about it (a "truck" of the detector can be a pickup)
+    h_std = 0.9 if not size_type and ct == "truck" else float(spec_for(ct)["height_std_m"])
+    h_size, h_rel = h_prior, h_std / h_prior
+    if phys_h is not None and 0.5 * h_prior <= phys_h <= 1.7 * h_prior:
+        e_px = horizon_err(float(np.median([o["t"] for o in obs]))) if horizon_err is not None else 0.0
+        z_typ = float(np.median([g[1] for g in clean_hits.values()])) if clean_hits else 20.0
+        s_ph = phys_h * math.hypot(0.04, z_typ * e_px / max(cam.f * cam.H, 1.0))
+        w_p, w_g = 1.0 / h_std ** 2, 1.0 / max(s_ph, 0.05) ** 2
+        h_size, h_rel = (w_p * h_prior + w_g * phys_h) / (w_p + w_g), (w_p + w_g) ** -0.5 / h_prior
 
+    whole = [(b[2] - b[0]) / max(b[3] - b[1], 1.0) for b in (o["box"] for o in obs) if b[0] >= 4.0 and b[2] <= cam.w - 4.0]
+    crosses = bool(whole) and float(np.median(whole)) >= SIDE_VIEW_AR
     pts = []
     for idx, o in enumerate(obs):
         if vx_at is not None:
@@ -623,6 +741,16 @@ def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at
         if idx in clean_hits:
             X, Z, _ = clean_hits[idx]
             clipped = False
+            if horizon_err is not None and bx[1] >= 4.0:        # also when the side of the picture cuts it: its height is still all there
+                cut = bx[0] < 4.0 or bx[2] > cam_local.w - 4.0
+                z_size = cam_local.f * h_size / max(bx[3] - bx[1], 4.0) + extra
+                s_ground = math.hypot(0.3 + 0.03 * Z, Z * Z * horizon_err(o["t"]) / (cam_local.f * cam_local.H))
+                s_size = math.hypot(0.3, z_size * math.hypot(SIZE_NOISE + (CUT_NOISE if cut else 0.0), h_rel))
+                w_g, w_s = 1.0 / s_ground ** 2, 1.0 / s_size ** 2
+                Z2 = (w_g * Z + w_s * z_size) / (w_g + w_s)
+                if z_d_ctr is not None and abs(Z - z_size) <= 0.25 * Z2 and abs(z_d_ctr - Z2) > DEPTH_OFF * Z2:
+                    z_d_ctr = None
+                X, Z = X * Z2 / max(Z, 0.5), Z2
             if z_d_ctr is not None:
                 Z_new, m_std = depth_geom.fuse_depth(Z, float(z_d_raw) + extra / max(float(depth_scale), 0.1),
                                                      scale=depth_scale, z_depth_iqr=z_d_iqr, ground_clipped=False)
@@ -655,6 +783,11 @@ def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at
                 m_std = max(1.1, 0.12 * Z)
             else:
                 continue
+        if not clipped:
+            X = body_offset(cam_local, bx, max(Z - extra, 1.5), ct, side)
+        cut = middle_when_cut(cam_local, bx, max(Z - extra, 1.5), ct) if not crosses and not side and not o.get("covered") else None
+        if cut is not None:
+            X, Z = cut
         se = float(s_ego(o["t"])) if s_ego is not None else 0.0
         off = float(curve.offset(se, Z)) if curve is not None else 0.0
         pts.append({
@@ -668,6 +801,8 @@ def project_track_observations(obs, cam, vtype, y_bottom=None, curve=None, vx_at
             "box": [round(float(v), 1) for v in o["box"]],
             "conf": round(float(o.get("conf", 0.5)), 3),
         })
+    if distance_from_size(pts, cam, size_type or vtype, max_z):
+        phys_h = phys_w = None
     return pts, ratios, phys_h, phys_w
 
 
@@ -758,6 +893,9 @@ def split_id_switches(obs, pts, frame_w=960.0):
     return segs if segs else [(obs, pts)]
 
 
+LONG_GONE = 0.2
+
+
 def stitch_tracklets(tracklets, max_gap_s=3.0, max_rounds=3, frame_w=960.0):
     """Merge fragmented tracklets across brief occlusions using 3D kinematic extrapolation +
     appearance cosine similarity + class compatibility, solved globally with Hungarian assignment.
@@ -837,13 +975,21 @@ def stitch_tracklets(tracklets, max_gap_s=3.0, max_rounds=3, frame_w=960.0):
                 if ds_err > gate_s or dd_err > gate_d or abs(eb["d0"] - ea["d1"]) > raw_d_lim:
                     continue
                 # Allow realistic braking/acceleration during brief occlusions; reject lane-swap speed teleports
-                if (ea["vs1"] * eb["vs0"] < -16.0) or dv_s > dv_s_gate or dv_d > 5.5:
+                # (the speed at the end of a short track is noisy: it does not rule out what the way it made in the gap agrees with)
+                v_gap = (eb["s0"] - ea["s1"]) / dt
+                fits = 0.3 <= dt <= 1.0 and dd_err <= 1.0 and min(ea["vs1"], eb["vs0"]) - 1.0 <= v_gap <= max(ea["vs1"], eb["vs0"]) + 1.0 and dv_s <= 10.0
+                if (ea["vs1"] * eb["vs0"] < -16.0) or (dv_s > dv_s_gate and not fits) or dv_d > 5.5:
                     continue
                 app_term = (0.25 * app_d) if app_d is not None else 0.08
                 c = (0.34 * (ds_err / gate_s) + 0.34 * (dd_err / gate_d)
-                     + 0.16 * (dv_s / dv_s_gate) + app_term + 0.04 * (dt / max_gap_s))
+                     + 0.16 * min(dv_s / dv_s_gate, 1.0) + app_term + 0.04 * (dt / max_gap_s))
                 if c <= 0.75:
                     cost[i, j] = c
+        for j in range(n):                                      # who was seen there just before is more likely than who has been gone for long
+            gap = {i: eps[j]["t0"] - eps[i]["t1"] for i in range(n) if cost[i, j] < BIG}
+            for i, dt in gap.items():
+                if dt > 1.0 and min(gap.values()) < 0.5 * dt:
+                    cost[i, j] += LONG_GONE
         row_ind, col_ind = linear_sum_assignment(cost)
         merges = []
         for r, c_idx in zip(row_ind, col_ind):
@@ -961,16 +1107,19 @@ def classify(t, s, d, v_ego):
 
 
 def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, vx_at=None,
-                   stitch=True, crops_map=None, max_z=MAX_TRACK_Z_M, vy_at=None):
+                   stitch=True, crops_map=None, max_z=MAX_TRACK_Z_M, vy_at=None, size_types=None):
     """Raw tracks -> smoothed, stitched road-coordinate track dicts.
 
     Preserves all legacy keys (`id`, `type`, `color`, `kind`, `t`, `s`, `z`, `d`, `v`, `first_t`,
     `last_t`, `n_obs`, `elev_ratio`) and enriches each track with `raw_ids`, `v_s`, `v_d`, `heading`,
     `phys_height_m`, `phys_width_m`, `coco_counts`, `type_confidence`, `signals`, and per-frame `frames`.
+    size_types: {raw id: type} where the type is known better than from the detector; only the size of the vehicle is taken from it.
     """
     from agents.stages.stage1_perception import depth_geom
     from agents.stages.stage1_perception import traj_smoothing
     from agents.stages.stage1_perception import vehicle_signals
+    raw = without_reflections(raw, y_bottom)
+    mark_covered(raw)
     cam_base = copy.copy(cam)
     # Calibrate global metric-depth scale factor against clean mid-range pinhole anchors if z_depth is present
     anchor_pairs = []
@@ -987,6 +1136,8 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
             if g_a is not None and 5.0 <= g_a[1] <= 38.0:
                 anchor_pairs.append((float(o["z_depth"]), float(g_a[1])))
     depth_scale = depth_geom.calibrate_depth_scale(anchor_pairs)
+    sizes = size_types or {}
+    horizon_err = horizon_error(raw, cam_base, y_bottom, vy_at)
 
     tracklets = []
     min_pre = min(2, int(min_obs)) if stitch else int(min_obs)
@@ -998,7 +1149,7 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
         vtype = max(set(types), key=types.count)
         pts, ratios, phys_h, phys_w = project_track_observations(
             obs, cam_base, vtype, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego,
-            max_z=max_z, vy_at=vy_at, depth_scale=depth_scale,
+            max_z=max_z, vy_at=vy_at, depth_scale=depth_scale, horizon_err=horizon_err, size_type=sizes.get(tid),
         )
         if len(pts) < min_pre:
             continue
@@ -1010,7 +1161,7 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
                 seg_vt = max(set(seg_types), key=seg_types.count)
                 seg_pts, seg_ratios, seg_ph, seg_pw = project_track_observations(
                     seg_obs, cam_base, seg_vt, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego,
-                    max_z=max_z, vy_at=vy_at, depth_scale=depth_scale,
+                    max_z=max_z, vy_at=vy_at, depth_scale=depth_scale, horizon_err=horizon_err, size_type=sizes.get(tid),
                 )
                 if len(seg_pts) < min_pre:
                     continue
@@ -1057,7 +1208,8 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
         if len(tl["raw_ids"]) > 1:
             pts, ratios, phys_h, phys_w = project_track_observations(
                 obs, cam_base, vtype, y_bottom=y_bottom, curve=curve, vx_at=vx_at, s_ego=s_ego,
-                max_z=max_z, vy_at=vy_at, depth_scale=depth_scale,
+                max_z=max_z, vy_at=vy_at, depth_scale=depth_scale, horizon_err=horizon_err,
+                size_type=next((sizes[i] for i in tl["raw_ids"] if i in sizes), None),
             )
             if len(pts) < min_obs:
                 continue
@@ -1106,6 +1258,7 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
         entry = {
             "id": int(tl["id"]),
             "raw_ids": [int(x) for x in tl.get("raw_ids") or [tl["id"]]],
+            "split_from": [int(x) for x in tl.get("split_groups") or []],      # ids whose track was cut in pieces, one of which is this
             "type": vtype,
             "type_confidence": round(min(0.65, mean_conf) if vtype in ("car", "truck") else min(0.85, mean_conf), 3),
             "color": color,
@@ -1136,6 +1289,7 @@ def to_road_tracks(raw, cam, s_ego, y_bottom=None, min_obs=MIN_OBS, curve=None, 
                     "s": round(p["s"], 2),
                     "d": round(p["d"], 2),
                     "clipped": p["clipped"],
+                    "std": p["meas_std"],
                 }
                 for p in pts
             ],
@@ -1185,6 +1339,7 @@ def _merge_two_tracks(a, b):
     merged["last_t"] = round(float(merged["t"][-1]), 2) if merged.get("t") else b.get("last_t")
     merged["n_obs"] = int(a.get("n_obs", 0)) + int(b.get("n_obs", 0))
     merged["raw_ids"] = sorted(set((a.get("raw_ids") or [a["id"]]) + (b.get("raw_ids") or [b["id"]])))
+    merged["split_from"] = sorted(set((a.get("split_from") or []) + (b.get("split_from") or [])))
     if not merged.get("color") and b.get("color"):
         merged["color"] = b["color"]
     return merged
@@ -1340,9 +1495,13 @@ def deduplicate_tracks(tracks, frame_w=960.0, frame_h=540.0):
                 vb_start = _end_vs(tb, at_end=False)
                 if va_end * vb_start < -4.0:
                     continue
-                if abs(va_end - vb_start) > max(6.5, 4.0 + 2.0 * dt_gap):
-                    continue
                 if not ta.get("s") or not tb.get("s") or not ta.get("d") or not tb.get("d"):
+                    continue
+                # the speeds at the border are noisy: they do not rule out a car that was seen at this place less than a second before
+                v_gap = (float(tb["s"][0]) - float(ta["s"][-1])) / dt_gap
+                fits = dt_gap <= 1.0 and abs(float(tb["d"][0]) - float(ta["d"][-1])) <= 2.6 and (
+                    min(va_end, vb_start) - 1.0 <= v_gap <= max(va_end, vb_start) + 1.0)
+                if abs(va_end - vb_start) > max(6.5, 4.0 + 2.0 * dt_gap) and not fits:
                     continue
                 s_pred = float(ta["s"][-1]) + 0.5 * (va_end + vb_start) * dt_gap
                 ds_err = abs(s_pred - float(tb["s"][0]))
@@ -1432,6 +1591,10 @@ def converging_cutin_track(tracks, t_crash, side="left", window=(-2.5, 2.5), col
         if p["id"] == tr["id"] or not p.get("d") or not p.get("z") or not p.get("t"):
             continue
         dt_gap = tr["t"][0] - p["t"][-1]
+        if p.get("s") and tr.get("s"):                          # it has to get from there to here
+            v_p = 0.5 * ((p.get("v") or [0.0])[-1] + (tr.get("v") or [0.0])[0])
+            if abs(tr["s"][0] - p["s"][-1] - v_p * dt_gap) > 5.0 + 5.0 * max(dt_gap, 0.0):
+                continue
         if 0.05 <= dt_gap <= 1.8 and p["d"][0] * sign >= 0.4 * lane_w and p["d"][-1] * sign >= d_pk * sign - 0.5:
             d_gap = min(abs(p["d"][-1] - tr["d"][0]), abs(p["d"][-1] - d_pk))
             if d_gap <= 3.0 and abs(p["z"][-1] - tr["z"][0]) <= 12.0:
@@ -1453,6 +1616,62 @@ def converging_cutin_track(tracks, t_crash, side="left", window=(-2.5, 2.5), col
     return {"track": tr, "prev_track": prev, "skip_ids": skip_ids, "d_start": round(float(d_start), 2),
             "lane_offset": lane_offset, "v_meas": round(v_meas, 2), "t_impact": t_impact,
             "side_strike": side_strike}
+
+
+TOUCH_WITHIN_S = 1.0          # a vehicle that touched the ego car was seen this close to the moment of it
+COARSE_S = 1.5                # how far off the moment of an event can be that was found with a few frames a second
+TOUCH_SIDE_M = 1.9            # centres of two cars side by side that touch
+TOUCH_AHEAD_M = 4.7           # ... one behind the other
+TOUCH_CLEAR_M = 1.5           # a vehicle that passes with more room than this did not touch
+
+
+def touched_ego_track(tracks, t_event):
+    """The track of the vehicle whose own motion brings it onto the ego car around t_event: each one is followed on with the speed it had
+    against the camera when it was last seen, until it is beside (or at) the ego car, and the room that is left between them counts.
+    {"track", "t_impact", "room_m"} or None. Most of the contact is outside the picture, so the last look at it has to say it."""
+    best = None
+    for tr in tracks:
+        fr = [(float(f["t"]), float(f["X"]), float(f["Z"])) for f in tr.get("frames") or [] if f.get("X") is not None and f.get("Z") is not None]
+        rows = np.array([r for r in fr if r[0] <= t_event + TOUCH_WITHIN_S])
+        if len(rows) < 4 or rows[-1, 0] < t_event - TOUCH_WITHIN_S or tr.get("kind") == "parked":
+            continue
+        last = rows[rows[:, 0] >= rows[-1, 0] - 1.0]
+        if len(last) < 4 or last[-1, 0] - last[0, 0] < 0.3:
+            continue
+        (vx, _), (vz, _) = np.polyfit(last[:, 0], last[:, 1], 1), np.polyfit(last[:, 0], last[:, 2], 1)
+        t0, x, z = last[-1, 0], float(np.median(last[-3:, 1])), float(np.median(last[-3:, 2]))
+        wait = 0.0 if abs(z) <= TOUCH_AHEAD_M else ((z - TOUCH_AHEAD_M) / -vz if vz < -0.3 else 99.0)
+        if t0 + wait > t_event + 2.5:
+            continue
+        vx, after = float(np.clip(vx, -3.0, 3.0)), 0.0
+        if vx * x < 0.0 and abs(vx) > 0.5:                      # side by side it still closes in, as long as they are beside each other
+            after = float(np.clip((abs(x + vx * min(wait, 1.5)) - TOUCH_SIDE_M) / abs(vx), 0.0, 1.0))
+            if abs(z + vz * (wait + after)) > TOUCH_AHEAD_M + 0.1:
+                after = 0.0
+        x_then, wait = x + vx * (min(wait, 1.5) + after), wait + after
+        room = max(abs(x_then) - TOUCH_SIDE_M, 0.0) if x_then * x > 0.0 else 0.0
+        cost = room + 0.3 * abs(t0 + wait - t_event)
+        if room <= TOUCH_CLEAR_M and (best is None or cost < best[0]):
+            best = (cost, tr, min(max(t0 + 0.15, t_event - TOUCH_WITHIN_S), t_event + TOUCH_WITHIN_S), room)
+    return best and {"track": best[1], "t_impact": round(best[2], 2), "room_m": round(best[3], 2)}
+
+
+def pieces_of(tracks, raw_ids):
+    """The tracks of a vehicle that the detector followed as raw_ids, in order of time. A track that was cut at a jump goes on under another
+    id ("split_from"); such a piece belongs to the vehicle when it goes on where the others stop, otherwise the detector had changed to another one."""
+    ids = {int(i) for i in raw_ids}
+    mine = [tr for tr in tracks if tr.get("t") and ids & ({int(tr["id"])} | {int(i) for i in tr.get("raw_ids") or []})]
+    cut = sorted((tr for tr in tracks if tr.get("t") and tr not in mine and ids & {int(i) for i in tr.get("split_from") or []}), key=lambda tr: -len(tr["t"]))
+    for tr in cut:
+        def goes_on(q):
+            a, b = (tr, q) if tr["t"][0] <= q["t"][0] else (q, tr)
+            dt = b["t"][0] - a["t"][-1]
+            ds = b["s"][0] - a["s"][-1] - (a.get("v") or [0.0])[-1] * max(dt, 0.0)
+            return dt >= -0.3 and abs(b["d"][0] - a["d"][-1]) <= 3.0 + 2.0 * max(dt, 0.0) and abs(ds) <= 5.0 + 5.0 * max(dt, 0.0)
+        near = min(mine, key=lambda q: max(q["t"][0] - tr["t"][-1], tr["t"][0] - q["t"][-1]), default=None)
+        if near is None or goes_on(near):
+            mine.append(tr)
+    return sorted(mine, key=lambda tr: tr["t"][0])
 
 
 def ego_relative(track, ts):

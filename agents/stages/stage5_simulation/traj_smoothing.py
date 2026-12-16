@@ -7,8 +7,9 @@ AutoScenario has no such frame for its recorded runs, so everything here works o
   1. Hampel (rolling-MAD) filter removes single-sample spikes.
   2. A Rauch-Tung-Striebel Kalman smoother (constant-acceleration model) smooths x(t) and y(t).
   3. Heading comes from the smoothed velocity, rate limited and held while the vehicle is (almost) standing.
-  4. The speed along the smoothed path is limited: top speed, acceleration, braking, jerk, and a cornering cap
-     v <= sqrt(a_lat / curvature). The path SHAPE is kept, only the timing along it changes.
+  4. The speed along the smoothed path is limited: top speed, acceleration, braking, and a cornering cap
+     v <= sqrt(a_lat / curvature). The path SHAPE is kept, only the timing along it changes, and it stays as close to
+     the measured timing as the limits allow (fit_arc_length).
 """
 import math
 
@@ -110,6 +111,54 @@ def limit_speed_profile(times, v_target, max_speed, max_accel, max_decel, max_je
     return v
 
 
+def fit_arc_length(times, s_ref, v_cap, max_accel, max_decel, weights=None, iterations=40):
+    """
+    Distance driven along a path at every time: as close as possible to the measured distance `s_ref` (weighted least
+    squares) while the speed stays within [0, v_cap] and the acceleration within [-max_decel, max_accel].
+
+    The limits only bend the motion where the measurement breaks them, and the error is spread to both sides of that
+    place. (Limiting the speed forward in time and integrating it instead never returns to the measurement: every metre
+    lost at one spike is missing for the rest of the track.)
+    """
+    t = np.asarray(times, dtype=float)
+    ref = np.asarray(s_ref, dtype=float)
+    n = len(t)
+    if n < 3:
+        return ref.copy()
+    dt = np.maximum(np.diff(t), 1e-3)
+    w = np.ones(n) if weights is None else np.asarray(weights, dtype=float)
+    cap = np.asarray(v_cap, dtype=float) * np.ones(n)
+    cap_seg = np.minimum(cap[1:], cap[:-1])
+    D1 = np.zeros((n - 1, n))
+    idx = np.arange(n - 1)
+    D1[idx, idx], D1[idx, idx + 1] = -1.0 / dt, 1.0 / dt
+    D2 = (D1[1:] - D1[:-1]) / (0.5 * (dt[1:] + dt[:-1]))[:, None]
+    base = np.diag(w)
+    if n > 3:                                                     # a little jerk cost: no bang-bang accelerations
+        J = np.diff(D2, axis=0) / float(np.median(dt))
+        base = base + 1e-5 * float(np.median(w)) * J.T @ J
+    rhs0 = w * ref
+    k_v, k_a = 1e4 * float(np.max(w)), 1e3 * float(np.max(w))
+    s = ref.copy()
+    active = None
+    for _ in range(iterations):
+        v, a = D1 @ s, D2 @ s
+        lo_v, hi_v, lo_a, hi_a = v < 0.0, v > cap_seg, a < -max_decel, a > max_accel
+        now = np.concatenate([lo_v, hi_v, lo_a, hi_a])
+        if active is not None and np.array_equal(now, active):
+            break
+        active = now
+        A, b = base.copy(), rhs0.copy()
+        for rows, mask, bound, k in ((D1, lo_v, np.zeros(n - 1), k_v), (D1, hi_v, cap_seg, k_v),
+                                     (D2, lo_a, np.full(n - 2, -max_decel), k_a), (D2, hi_a, np.full(n - 2, max_accel), k_a)):
+            if mask.any():
+                R = rows[mask]
+                A += k * R.T @ R
+                b += k * R.T @ bound[mask]
+        s = np.linalg.solve(A, b)
+    return np.maximum.accumulate(s)
+
+
 def _wrap(a):
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
@@ -167,8 +216,8 @@ def smooth_trajectory(times, x, y, vtype="car", dt=0.1, meas_std=0.15, process_s
                 gap = float(t_raw[hi] - t_raw[hi - 1])
                 if gap > 0.35 and (t[k_t] - t_raw[hi - 1]) > 0.12 and (t_raw[hi] - t[k_t]) > 0.12:
                     ms[k_t] = max(ms[k_t], 3.5)
-    xs, vx, _ = rts_smoother_1d(t, xs, ms, process_std)
-    ys, vy, _ = rts_smoother_1d(t, ys, ms, process_std)
+    xs, vx, ax = rts_smoother_1d(t, xs, ms, process_std)
+    ys, vy, ay = rts_smoother_1d(t, ys, ms, process_std)
 
     speed = np.hypot(vx, vy)
     s_path = _arc_lengths(xs, ys)
@@ -178,16 +227,22 @@ def smooth_trajectory(times, x, y, vtype="car", dt=0.1, meas_std=0.15, process_s
         return {"times": t, "x": np.full(n, xs[0]), "y": np.full(n, ys[0]), "h": np.full(n, h0),
                 "v": np.zeros(n), "max_deviation_m": 0.0}
 
-    h = smooth_heading(t, vx, vy, h0=(math.atan2(vy[np.argmax(speed)], vx[np.argmax(speed)])
-                                       if initial_heading is None else initial_heading))
-    yaw_rate = np.abs(np.gradient(np.unwrap(h), t))
-    kappa = yaw_rate / np.maximum(speed, 0.5)
-    v_curve = np.sqrt(lim["max_lat_accel"] / np.maximum(kappa, 1e-6))
-    v_lim = limit_speed_profile(t, np.minimum(speed, v_curve), lim["max_speed"], lim["max_accel"],
-                                lim["max_decel"], lim["max_jerk"])
-
-    # integrate the feasible speed along the smoothed path (trapezoid), then read the path back at that arc length
-    s_new = np.concatenate([[0.0], np.cumsum(0.5 * (v_lim[1:] + v_lim[:-1]) * np.diff(t))])
+    if initial_heading is None:                             # the direction of the first half second it really moves
+        k0 = int(np.argmax(speed >= min(0.5, 0.5 * float(speed.max()))))
+        k1 = max(k0 + 1, int(np.searchsorted(t, t[k0] + 0.5)))
+        initial_heading = math.atan2(float(np.sum(vy[k0:k1])), float(np.sum(vx[k0:k1])))
+    h = smooth_heading(t, vx, vy, h0=initial_heading)
+    # cornering: the sideways part of the measured acceleration, v x a / |v|, may not exceed what the tyres hold
+    a_lat = np.abs(vx * ay - vy * ax) / np.maximum(speed, 0.5)
+    k = int(np.searchsorted(t, t[0] + 0.5))                 # the smoother starts and ends without knowing the acceleration
+    if 2 * k < len(t):
+        a_lat[:k] = np.maximum(a_lat[:k], a_lat[k])
+        a_lat[-k:] = np.maximum(a_lat[-k:], a_lat[-k - 1])
+    v_curve = np.where(a_lat > lim["max_lat_accel"],
+                       speed * np.sqrt(lim["max_lat_accel"] / np.maximum(a_lat, 1e-6)), np.inf)
+    # the distance driven, held to the measured one within the limits; then the path is read back at that distance
+    s_new = fit_arc_length(t, s_path, np.minimum(lim["max_speed"], v_curve), lim["max_accel"], lim["max_decel"],
+                           weights=1.0 / np.maximum(ms, 0.05) ** 2)
     s_new = np.maximum(s_new, 0.0)
     s_ref, x_ref, y_ref = s_path, xs, ys
     if s_new[-1] > s_path[-1]:

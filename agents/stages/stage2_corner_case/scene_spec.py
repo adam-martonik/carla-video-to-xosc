@@ -19,6 +19,7 @@ pipeline: values are validated, clamped and defaulted here.
 }
 """
 import copy
+import math
 
 from agents.stages.stage2_corner_case.vehicle_types import ACTOR_TYPES, EGO_TYPES, VEHICLE_SYNONYMS
 
@@ -26,6 +27,7 @@ RELATIONS = ("ahead", "behind", "beside", "oncoming", "cross_left", "cross_right
 BEHAVIORS = ("stopped", "driving", "braking", "cutting_in", "turning_left", "turning_right", "crossing")
 EGO_BEHAVIORS = ("cruise", "slow_to_stop", "stopped", "turn_left", "turn_right")
 EVENTS = ("collision", "near_miss", "miss", "none")
+EVENT_WITH = ("ego", "vehicle", "roadside")     # what actor_id meets: the camera car, actor2_id, or a barrier / the side of the road
 
 EDGES = ("barrier", "shoulder", "open")
 BARRIER_STYLES = ("jersey", "guardrail", "none")
@@ -113,7 +115,6 @@ def _bool(v):
 
 def _centerline(v):
     """List of >= 2 finite [x, y] points, else None."""
-    import math
     if not isinstance(v, (list, tuple)) or len(v) < 2:
         return None
     out = []
@@ -165,7 +166,6 @@ def _lane_profile(v):
 
 def _series(v, lo, hi, width=2):
     """[[t, value, ...], ...] with finite numbers, t increasing and the values clamped to lo..hi; None when unusable."""
-    import math
     if not isinstance(v, (list, tuple)) or len(v) < 2:
         return None
     out = []
@@ -177,6 +177,24 @@ def _series(v, lo, hi, width=2):
         if len(row) < width or not all(math.isfinite(x) for x in row) or (out and row[0] <= out[-1][0]):
             return None
         out.append([row[0]] + [max(lo, min(hi, x)) for x in row[1:]] if width == 2 else row)
+    return out
+
+
+def _measured_extras(v):
+    """What comes with a measured path: its typical error (m), the spans of time [[t0, t1]] in which the vehicle reverses, and, when it
+    could as well have stood still, from where and where it was seen [[t, s of the camera, s, d]]."""
+    out = {}
+    if v.get("path_error_m") is not None:
+        out["path_error_m"] = round(_num(v.get("path_error_m"), 0.0, 100.0, 1.0), 2)
+    spans = []
+    for r in v.get("reversing") or []:
+        if isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, (int, float)) and math.isfinite(x) for x in r) and r[0] < r[1]:
+            spans.append([round(float(r[0]), 2), round(float(r[1]), 2)])
+    if spans:
+        out["reversing"] = spans
+    sights = _series(v.get("may_stand"), -1e6, 1e6, width=4)
+    if sights:
+        out["may_stand"] = sights
     return out
 
 
@@ -203,6 +221,9 @@ def _replay(v):
             "path": path,
             "speed": _series(r.get("speed"), 0.0, 200.0) or [],
         }
+        item.update(_measured_extras(r))
+        if r.get("wrong_way"):
+            item["wrong_way"] = True
         if r.get("type_confidence") is not None:
             item["type_confidence"] = round(_num(r.get("type_confidence"), 0.0, 1.0, 0.5), 3)
         if r.get("orientation"):
@@ -325,6 +346,8 @@ def road_features(road, lanes):
                 continue
             if f.get("crosses") in ("left", "right"):           # it crosses only the roads on that side of the ego road
                 c["crosses"] = f["crosses"]
+                if f.get("reach_m") is not None:                # and ends this far from it
+                    c["reach_m"] = round(_num(f["reach_m"], 10.0, 200.0, 60.0), 1)
             c.update(_assumed(f, ("at_m", "angle_deg", "height_m", "lanes")))
         out.append(c)
     return out
@@ -420,6 +443,10 @@ def normalize(obj):
                 meas["t_event_s"] = round(_num(m.get("t_event_s"), 1.0, 30.0, 5.0), 2)
             if m.get("side_strike"):
                 meas["side_strike"] = True
+            path = _series(m.get("path"), -1e6, 1e6, width=3)
+            if path and len(path) >= 2:
+                meas["path"] = path
+                meas.update(_measured_extras(m))
             act["measured"] = meas
         actors.append(act)
     spec["actors"] = actors
@@ -435,7 +462,10 @@ def normalize(obj):
     if isinstance(a2, list):
         a2 = a2[0] if a2 else None
     spec["event"]["actor2_id"] = str(a2) if a2 is not None and str(a2) in ids and str(a2) != str(spec["event"]["actor_id"]) else None
-    spec["event"]["time_s"] = _num(ev.get("time_s"), 1.0, 30.0, 5.0)
+    if spec["event"]["type"] != "none":
+        met = ev.get("with") if ev.get("with") in EVENT_WITH else "ego"
+        spec["event"]["with"] = "vehicle" if spec["event"]["actor2_id"] else ("ego" if met == "vehicle" else met)
+    spec["event"]["time_s"] = _num(ev.get("time_s"), 1.0, 600.0, 5.0)
     spec["event"]["description"] = str(ev.get("description", ""))[:200]
     cp = ev.get("contact_parts")
     if isinstance(cp, dict):
@@ -452,6 +482,7 @@ def normalize(obj):
         spec["event"]["time_shift_s"] = round(_num(ev.get("time_shift_s"), -10.0, 15.0, 0.0), 3)
     if spec["event"]["type"] != "none" and spec["event"]["actor_id"] is None:
         spec["event"]["type"] = "none"      # an event needs an actor
+        spec["event"].pop("with", None)
     env = obj.get("environment")
     if isinstance(env, dict):
         spec["environment"] = {

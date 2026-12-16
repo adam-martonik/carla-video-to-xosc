@@ -9,7 +9,7 @@ from agents.stages.stage3_map.constants import DIVERGE_D_M, DIVERGE_LEN_M, RISE_
 from agents.stages.stage3_map.generated import Road, _required_road_length, _road_with_profile, split_index
 from agents.stages.stage3_map.graph import graph_from_dict, opposite_id, write_graph_net
 from agents.stages.stage3_map.kinematics import _ego_travel
-from agents.stages.stage3_map.layout import EGO_DRIVES_FROM_M, add_branch, add_opposite, compose, span
+from agents.stages.stage3_map.layout import BRIEF_M, EGO_DRIVES_FROM_M, add_branch, add_opposite, branch_rise, compose, joined, span
 from agents.stages.stage3_map.net_export import write_net, xodr_pieces
 from agents.stages.stage3_map.net_lanes import import_net, read_net
 from agents.stages.stage3_map.road_frame import RoadFrame
@@ -22,10 +22,11 @@ ROUND_M = 20.0          # slopes begin and end in a curve of twice this length
 EASE_M = 40.0           # and reach their measured height again over this distance
 
 
-def _height(profile, meets):
+def _height(profile, meets, brief=()):
     """Height of the road over s. It follows the measured profile, but is level where roads meet (`meets`: list of s), as junctions
     mostly are: CARLA closes the gaps of a junction with a patch at the height of the junction that reaches several metres onto the
-    roads, and on a slope that patch is a step across the road which throws fast cars into the air."""
+    roads, and on a slope that patch is a step across the road which throws fast cars into the air. `brief`: places at the top of a ramp, where
+    there is room for a short level stretch only."""
     if not profile:
         return lambda s: 0.0
     flat, groups = LEVEL_M + ROUND_M, []
@@ -40,9 +41,22 @@ def _height(profile, meets):
     for a, b in groups:
         z = 0.5 * (_interp(profile, a) + _interp(profile, b))
         pts += [(a - flat, z), (b + flat, z)]
+    for s in brief:
+        z = _interp(profile, s)
+        pts = [p for p in pts if abs(p[0] - s) >= BRIEF_M] + [(s - BRIEF_M, z), (s + BRIEF_M, z)]
     pts.sort()
     steps = range(-int(ROUND_M), int(ROUND_M) + 1, 5)
     return lambda s: sum(_interp(pts, s + d) for d in steps) / len(steps)
+
+
+def _from_the_split(profile, sections):
+    """A ramp taken by the ego car starts to climb only behind the level stretch at the split. All of it moves back by that much, which
+    keeps it as steep as it was given."""
+    at = next((sc["s0"] for sc in sections if (sc.get("branch") or {}).get("rise_m", 0.0) < 0.0), None)
+    if at is None or not profile:
+        return profile
+    flat, z = LEVEL_M + ROUND_M, _interp(profile, at)
+    return [p for p in profile if p[0] < at] + [[at, z], [at + flat, z]] + [[s + flat, h] for s, h in profile if s > at]
 
 
 def _interp(profile, s):
@@ -160,12 +174,15 @@ def _composed(case, out_dir, scene_id, features):
         sections = base.sections
         notes.append(note)
     frame = base.frame
-    elev = [[s + behind, z] for s, z in r.get("elevation_profile") or []]
+    elev = _from_the_split([[s + s_ego, z] for s, z in r.get("elevation_profile") or []], sections)          # counted from the ego car
+    features, found = joined(features, s_ego, lambda s: _interp(elev, s),
+                             lambda s, side: _interp(elev, s) + branch_rise(sections, s, side, lambda q: _interp(elev, q)))
+    notes += found
     meets = [sc["s0"] for sc in sections[1:]]
     for f in features:
-        if f["kind"] != "crossing_road" or not f.get("height_m"):
+        if not f.get("bridge") and (f["kind"] != "crossing_road" or not f.get("height_m")):
             meets += list(span(f, s_ego))
-    z_main = _height(elev, meets)
+    z_main = _height(elev, meets, [s_ego + f["at_m"] for f in features if f.get("bridge")])
     g, info = compose(frame, sections, base.Lw, base.one_way, width, features, s_ego, spec["ego"]["behavior"], z_main=z_main)
     add_branch(g, info, frame, width, sections, z_main)
     if r.get("opposite") and base.one_way:
@@ -203,7 +220,17 @@ def _composed(case, out_dir, scene_id, features):
     plan = _plain_plan(spec, axis, no_shoulder=info["ring_roads"], no_shoulder_sides=inner)
     two_way = [x for rid, x in g.roads.items() if x["lanes_opposite"]]
     plan["two_way_roads"] = [x["id"] for x in two_way] + [opposite_id(x["id"]) for x in two_way]
-    return _describe(lanes, nodes, notes, plan, lane_idx, axis, junctions_on(lanes, nodes, route, axis_frame, lane_idx))
+    spans = [{"road": rid, "half_m": round(max(g.roads[rid]["lanes"], g.roads[rid]["lanes_opposite"]) * g.roads[rid]["lane_width_m"], 2),
+              "line": [[round(x + ox, 2), round(y + oy, 2), round(z, 2)] for x, y, z in pts]} for rid, pts in info["spans"] if len(pts) > 1]
+    if spans:
+        plan["open_spans"] = spans
+    junctions = junctions_on(lanes, nodes, route, axis_frame, lane_idx)
+    for f in features:
+        if f.get("bridge") and travel(T) < f["at_m"] - 2.0 * LEVEL_M:
+            for j in junctions:                             # the ego car is not there yet when the event happens: it has no part in it
+                if abs(j["s"] - s_ego - f["at_m"]) < LEVEL_M:
+                    j["crossing"] = False
+    return _describe(lanes, nodes, notes, plan, lane_idx, axis, junctions)
 
 
 def _on_given_net(case, out_dir, scene_id, source, ego_road):

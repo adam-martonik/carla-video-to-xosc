@@ -8,7 +8,8 @@ the imprint stage then chooses the start):
   roundabout     the same, plus "radius_m" and "lanes" (in the ring)
   on_ramp, exit  "side", "lanes", "length_m" (of the extra lane), "rise_m" (height of the far end)
   crossing_road  "angle_deg", "height_m" (above the ego road; negative: the ego car is on the bridge), "lanes", "lanes_opposite",
-                 "crosses" ("left" or "right": it ends beside the ego road and crosses only the roads on that side)
+                 "crosses" ("left" or "right": it crosses only the roads on that side, "height_m" is above those),
+                 "reach_m" (how far from the ego road it ends there; the ground under it is open as far as that)
 
 Angles are seen from the ego car: 0 straight on, 90 left, -90 right. `lanes` of an arm lead towards the junction, `lanes_opposite`
 away from it. Nothing is added that is not listed; what cannot be built is left out with a note.
@@ -25,12 +26,55 @@ BESIDE_GAP_M = 7.0          # a bridge that does not cross the ego road ends thi
 RAMP_M = 120.0              # a ramp comes in over this distance
 RAMP_D_M = 25.0             # ... from this far beside the road
 MIN_ARM_GAP_DEG = 25.0
+SAME_LEVEL_M = 2.0           # roads whose heights differ by less meet
+BEND_M = 95.0                # the road on a bridge can bend to meet the ego road up to this far behind the bridge
+OPEN_FROM_M = 8.0            # the ego road stands on the ground: under a bridge that meets it the ground is open from here on
+BRIEF_M = 15.0               # a ramp is level for this long before it meets that road
 OFF_MIDDLE = 0.85            # share of the radius by which a road may pass the middle of a roundabout
 EGO_DRIVES_FROM_M = 100.0   # road in front of a junction whose distance is not known
 
 
 def wrap(a):
     return (a + 180.0) % 360.0 - 180.0
+
+
+def joined(features, s_ego, z_ego, z_beside):
+    """A bridge that crosses only the roads on one side ends at the ego road. Where that has climbed to the height of the bridge, the two
+    roads meet: the bridge becomes a side road of a junction. When the ego road gets there only behind the bridge, the road on the bridge
+    bends towards that place. z_ego(s), z_beside(s, side): height of the ego road and of the road beside it."""
+    out, notes = [], []
+    for f in features:
+        side = f.get("crosses") if f["kind"] == "crossing_road" else None
+        s = s_ego + f["at_m"]
+        meets = None
+        if side and f["height_m"] > 0.0:
+            z = z_beside(s, side) + f["height_m"]
+            up = next((q for q in range(int(s - BEND_M), int(s + BEND_M)) if z_ego(q) >= z - 0.3 and z_ego(q) - z_beside(q, side) > SAME_LEVEL_M), None)
+            if up is not None and max(up + BRIEF_M, s) <= s + BEND_M and abs(z_ego(max(up + BRIEF_M, s)) - z) <= SAME_LEVEL_M:
+                meets = max(up + BRIEF_M, s)
+        if meets is not None:
+            angle = wrap(f["angle_deg"])
+            if (angle > 0.0) != (side == "left"):
+                angle = wrap(angle + 180.0)
+            arm = {"angle_deg": angle, "lanes": f["lanes_opposite"] if side == "right" else f["lanes"],
+                   "lanes_opposite": f["lanes"] if side == "right" else f["lanes_opposite"], "length_m": 2.0 * CROSSING_HALF_M, "evidence": f.get("evidence", "seen"),
+                   "reach_m": f.get("reach_m"), "bridge_at": {"s": s, "angle_deg": angle}}
+            if meets - s > 8.0:
+                arm.update(bend={"s": s, "angle_deg": angle}, angle_deg=math.copysign(135.0, angle))
+            notes.append("crossing_road at %.0f m: the ego road has climbed to its height at %.0f m, the two roads meet" % (f["at_m"], meets - s_ego))
+            f = {"kind": "junction", "at_m": meets - s_ego, "through": True, "signals": False, "arms": [arm], "bridge": True}
+        out.append(f)
+    return out, notes
+
+
+def open_span(line, at, heading, reach, clear):
+    """The points (x, y, z) of the line of a bridge that lie between `clear` and `reach` metres from `at`, in the direction of the heading."""
+    ux, uy = math.cos(math.radians(heading)), math.sin(math.radians(heading))
+    out = []
+    for a, b in zip(line, line[1:]):
+        n = max(int(math.dist(a[:2], b[:2]) / 2.0), 1)
+        out += [tuple(a[k] + (b[k] - a[k]) * i / n for k in (0, 1, 2)) for i in range(n)]
+    return [p for p in out + [tuple(line[-1])] if clear <= (p[0] - at[0]) * ux + (p[1] - at[1]) * uy <= reach]
 
 
 def span(f, s_ego):
@@ -43,6 +87,25 @@ def span(f, s_ego):
     if f["kind"] in ("on_ramp", "exit"):
         return s, s + f["length_m"]
     return s - 1.0, s + 1.0
+
+
+def rise_at(branch, s, s_b, z_main):
+    """How much higher than the ego road a branch is at s that left it at s_b. When it is the ego road that climbs, the branch simply
+    stays at its height, until it is as far below as it was measured."""
+    rise = branch.get("rise_m", 0.0)
+    climbed = z_main(s) - z_main(s_b)
+    if rise < 0.0 and z_main(s_b + RISE_START_M + RISE_LEN_M) - z_main(s_b) > 0.5:
+        return min(0.0, max(rise, -climbed))
+    return rise * _smooth((s - s_b - RISE_START_M) / RISE_LEN_M)
+
+
+def branch_rise(sections, s, side, z_main):
+    """The same for the lanes that have left the ego road on this side before s; 0 when there are none."""
+    for sc in sections:
+        br = sc.get("branch") or {}
+        if br.get("side") == side and sc["s0"] <= s:
+            return rise_at(br, s, sc["s0"], z_main)
+    return 0.0
 
 
 def g_split_left(sections, s):
@@ -116,7 +179,9 @@ def compose(frame, sections, lanes_opposite, one_way, width, features, s_ego, be
     gap = min(sc["m"] for sc in main.secs)
     for sc in main.secs:
         sc["m"] -= gap
-    info = {"pieces": [], "last": None, "bent": False, "notes": notes, "left_shift_lanes": gap, "ring_roads": [], "ramp_roads": []}
+    info = {"pieces": [], "last": None, "bent": False, "notes": notes, "left_shift_lanes": gap, "ring_roads": [], "ramp_roads": [],
+            "high": set(),                                  # junctions with a bridge: it passes above the roads beside the ego road
+            "spans": []}                                    # [(road, its points with open ground below)]
 
     def pt(s, d=0.0):
         return frame.to_xy(s, d) + (z_main(s),)
@@ -189,6 +254,8 @@ def compose(frame, sections, lanes_opposite, one_way, width, features, s_ego, be
             else:
                 nxt = new_node(name, s1, 0.0, st1["f"]["signals"])
             st1["name"] = name
+            if st1["f"].get("bridge"):
+                info["high"].add(name)
         elif last:
             nxt = new_node("end", s1)
         else:
@@ -223,8 +290,21 @@ def compose(frame, sections, lanes_opposite, one_way, width, features, s_ego, be
         """A road that ends at `node`, or starts there when no lane leads towards it."""
         z = g.nodes[node]["z"]
         ux, uy = math.cos(math.radians(heading)), math.sin(math.radians(heading))
-        far = g.node(rid + "_far", xy[0] + ARM_M * ux, xy[1] + ARM_M * uy, z)
-        line = [(xy[0] + q * ux, xy[1] + q * uy, z) for q in (ARM_M, 0.75 * ARM_M, 0.5 * ARM_M, 0.25 * ARM_M, 0.0)]
+        long = arm.get("length_m") or ARM_M
+        far = None if arm.get("bend") else g.node(rid + "_far", xy[0] + long * ux, xy[1] + long * uy, z)
+        line = [(xy[0] + q * ux, xy[1] + q * uy, z) for q in (long, 0.75 * long, 0.5 * long, 0.25 * long, 0.0)]
+        if arm.get("bend"):                                 # straight along the bridge, then in a curve to the node
+            x0, y0 = frame.to_xy(arm["bend"]["s"])
+            h = math.radians(frame.heading(arm["bend"]["s"]) + arm["bend"]["angle_deg"])
+            on = lambda q: (x0 + q * math.cos(h), y0 + q * math.sin(h))
+            turn = math.dist((x0, y0), xy)                  # it meets the ego road at about 45 degrees
+            a, b = on(2.0 * turn), on(turn)
+            curve = [tuple((1 - t) ** 2 * a[k] + 2 * t * (1 - t) * b[k] + t * t * xy[k] for k in (0, 1)) + (z,) for t in (0.1 * i for i in range(11))]
+            line = [on(2.0 * turn + q * long) + (z,) for q in (0.75, 0.5, 0.25)] + curve
+            far = g.node(rid + "_far", *line[0])
+        if arm.get("reach_m"):
+            at = arm["bridge_at"]
+            info["spans"].append((rid, open_span(line, frame.to_xy(at["s"]), frame.heading(at["s"]) + at["angle_deg"], arm["reach_m"], OPEN_FROM_M)))
         if arm["lanes"] > 0:
             g.road(rid, far, node, line, arm["lanes"], arm["lanes_opposite"], 0, W, speed_ms, arm.get("evidence", "seen"))
             return opposite_id(rid)
@@ -276,7 +356,7 @@ def compose(frame, sections, lanes_opposite, one_way, width, features, s_ego, be
         if f["kind"] == "crossing_road":
             x, y = frame.to_xy(min(f["s"], end_s))
             h = math.radians(frame.heading(f["s"]) + f["angle_deg"])
-            z = z_main(f["s"]) + f["height_m"]
+            z = z_main(f["s"]) + f["height_m"] + (branch_rise(sections, f["s"], f["crosses"], z_main) if f.get("crosses") else 0.0)
             reach = [e * CROSSING_HALF_M for e in (-1.0, -0.5, 0.0, 0.5, 1.0)]
             if f.get("crosses"):
                 # from just beside the ego road to the far side of the roads next to it
@@ -292,6 +372,8 @@ def compose(frame, sections, lanes_opposite, one_way, width, features, s_ego, be
             g.node(rid + "_a", *ends_[0])
             g.node(rid + "_b", *ends_[-1])
             g.road(rid, rid + "_a", rid + "_b", ends_, f["lanes"], f["lanes_opposite"], 0, W, speed_ms, "seen")
+            if f.get("crosses") and f.get("reach_m"):
+                info["spans"].append((rid, open_span(ends_, (x, y), math.degrees(h) + (0.0 if sign > 0.0 else 180.0), f["reach_m"], OPEN_FROM_M)))
         elif f["kind"] in ("on_ramp", "exit"):
             on = f["kind"] == "on_ramp"
             s_at = f["s"] if on else f["s"] + f["length_m"]
@@ -354,7 +436,7 @@ def add_branch(g, info, frame, width, sections, z_main):
         s = b["s0"]
         while s < frame.length:
             x, y = frame.to_xy(s, -j0 * width + sign * DIVERGE_D_M * _smooth((s - b["s0"]) / DIVERGE_LEN_M))
-            line.append((x, y, z_main(s) + br.get("rise_m", 0.0) * _smooth((s - b["s0"] - RISE_START_M) / RISE_LEN_M)))
+            line.append((x, y, z_main(s) + rise_at(br, s, b["s0"], z_main)))
             s += 4.0
         g.node("branch_far", *line[-1])
         g.road("branch", g.roads[rid_m]["to"], "branch_far", line, k, back, m if back else 0, width, 15.0, "measured")
@@ -367,8 +449,8 @@ def add_branch(g, info, frame, width, sections, z_main):
             for q in range(back):
                 g.connect(opposite_id("branch"), opposite_id(rid_m), q, q)
         if left:
-            info["left_line"] = lambda s, s_b=b["s0"], d=-j0 * width, rise=br.get("rise_m", 0.0): (
-                d + DIVERGE_D_M * _smooth((s - s_b) / DIVERGE_LEN_M), rise * _smooth((s - s_b - RISE_START_M) / RISE_LEN_M)) if s > s_b else None
+            info["left_line"] = lambda s, s_b=b["s0"], d=-j0 * width: (
+                d + DIVERGE_D_M * _smooth((s - s_b) / DIVERGE_LEN_M), rise_at(br, s, s_b, z_main)) if s > s_b else None
         info["split_at"] = b["s0"]
         info["ramp_roads"].append(("branch", br["side"]))
         for e in range(k):
@@ -382,7 +464,7 @@ def add_opposite(g, info, frame, width, behind, z_main):
     """The carriageway of the oncoming traffic behind the wall on the left (road.opposite): a road of its own that keeps its distance
     from the ego road or, after a fork, from the road that goes on to the left. It has no connection with the other roads."""
     built = {r["id"].split("_")[0] for r in g.roads.values()}
-    if any(b.startswith("j") for b in built) or any(side == "left" and rid.startswith("ramp") for rid, side in info["ramp_roads"]):
+    if any(b.startswith("j") and b not in info["high"] for b in built) or any(side == "left" and rid.startswith("ramp") for rid, side in info["ramp_roads"]):
         info["notes"].append("road of the oncoming traffic: a junction or a ramp lies on that side, left out")
         return
     end, line, s = info["pieces"][-1][2], [], 0.0

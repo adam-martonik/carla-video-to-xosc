@@ -244,6 +244,9 @@ FORK_SLOPE = 0.15            # m sideways per m along the road: a car on lanes t
 FORK_GENTLE_SLOPE = 0.055    # gentle highway-ramp divergence slope when combined with large net outward shift (>=4m) and elevation/far-outer position
 FORK_MIN_SPAN_M = 8.0        # ... over at least this much road
 FORK_MIN_TRACKS = 2
+FORK_LEFT_M = 1.0            # a car has begun to pull away once it is this much further to the side than at first
+FORK_HIGH = 1.2              # ground / size distance of a car that is on a road above the ego car's
+FORK_BESIDE_MS = 5.0         # a car that counts as driving on the other road is at least this fast
 CLIMB_RATIO = 1.2            # ground / size distance of cars on the branch above which it climbs (flat: about 0.8 .. 1.2)
 CLIMB_REL = 1.15             # ... and at least this much above the cars on the ego road (the same ratio on flat ground)
 
@@ -275,6 +278,8 @@ def diverging_tracks(tracks, lane_w):
         if whole_slope >= FORK_GENTLE_SLOPE and net_shift >= 4.0 and (elev >= 1.15 or abs(d[-1]) >= 4.0 * lw):
             # Split begins where the car first leaves the continuing carriageway (> 3.0 * lw) or mid-ramp
             idx_leave = next((i for i, dv in enumerate(d) if dv * side >= 3.2 * lw), len(s) // 2)
+            if idx_leave == 0:                      # it was out there from the start, in a lane of the road that is still one: where it begins to leave
+                idx_leave = max(next((i for i, dv in enumerate(d) if (dv - d[0]) * side >= FORK_LEFT_M), 1) - 1, 0)
             out.append((t, "left" if side > 0 else "right", float(s[idx_leave])))
             continue
         # Vehicle already established far outside the continuing carriageway (>= 3.5 * lw) on an elevated ramp
@@ -300,15 +305,29 @@ def diverging_tracks(tracks, lane_w):
     return out
 
 
+def on_a_higher_road(tracks, lane_w, side):
+    """Same-direction cars that drive beyond the lanes of the ego road on that side, on ground that is higher: they are past the split, and
+    need not pull away any more."""
+    import numpy as np
+    sign, far = (1.0 if side == "left" else -1.0), 3.5 * max(float(lane_w or 3.5), 2.5)
+    return [t for t in tracks if t.get("kind") == "same" and len(t["s"]) >= 6 and (t.get("elev_ratio") or 0.0) >= FORK_HIGH
+            and min(sign * float(v) for v in t["d"]) >= far and t.get("t")
+            and float(t["s"][-1]) - float(t["s"][0]) >= max(FORK_MIN_SPAN_M, FORK_BESIDE_MS * (float(t["t"][-1]) - float(t["t"][0])))]
+
+
 def fork_from_tracks(tracks, lane_w):
-    """A fork seen in the traffic itself: FORK_MIN_TRACKS or more cars on one side pulling away from the ego road. The split is
-    where those cars began diverging (median). Returns {"side", "s_split", "ids"} or None."""
+    """A fork seen in the traffic itself: FORK_MIN_TRACKS or more cars on one side, at least one of which pulls away from the ego road; the
+    others do so too or already drive on the other road, above this one. The split is where the cars began diverging (median). Returns
+    {"side", "s_split", "ids"} or None."""
     import numpy as np
     div = diverging_tracks(tracks, lane_w)
     for side in ("left", "right"):
         ts = [(t, s_div) for t, sd, s_div in div if sd == side]
-        if len(ts) >= FORK_MIN_TRACKS:
-            return {"side": side, "s_split": float(np.median([s_div for _, s_div in ts])), "ids": [t["id"] for t, _ in ts]}
+        ids = [t["id"] for t, _ in ts]
+        if ts:
+            ids += [t["id"] for t in on_a_higher_road(tracks, lane_w, side) if t["id"] not in ids]
+        if len(ids) >= FORK_MIN_TRACKS:
+            return {"side": side, "s_split": float(np.median([s_div for _, s_div in ts])), "ids": ids}
     return None
 
 
@@ -341,6 +360,30 @@ def branch_climbs(tracks, side, beyond_m, ids=()):
         or (has_base and ref > 0.5 and med >= 1.08 and (med / ref) >= 1.25)
     )
     return climbs, med, len(rs)
+
+
+def lanes_before_split(prof, k, fork, tracks, lane_w, ego_j):
+    """Widen the road in front of the split (section k - 1) on the side of the fork until the cars that leave have a lane there: the outer
+    lanes of a wide road are often not seen on the ground. Returns the ego lane, counted from the left."""
+    import numpy as np
+    a, left = prof[k - 1], fork["side"] == "left"
+    beside = ego_j - a["m"] if left else a["m"] + a["n"] - 1 - ego_j           # lanes there are on that side
+    need = beside
+    for t in tracks:
+        if t.get("id") in (fork.get("ids") or []) and t.get("s") and t.get("d"):
+            d = [abs(float(v)) for s, v in zip(t["s"], t["d"]) if float(s) < a["d1"]]
+            if len(d) >= 5 and float(t["s"][0]) < a["d1"] - 10.0:
+                need = max(need, int(round(float(np.median(d)) / max(float(lane_w or 3.5), 2.5))))
+    from agents.stages.stage1_perception import lane_profile
+    grow = min(need - beside, lane_profile.MAX_LANES - a["n"])
+    if grow <= 0:
+        return ego_j
+    a["n"] += grow
+    if left:                                        # the lanes are counted from the left
+        for sc in prof[k:]:
+            sc["m"] += grow
+        ego_j += grow
+    return ego_j
 
 
 def apply_fork(prof, fork, tracks, lane_w, ego_j=None, base_lanes=None, branch_probe=None, video=None, duration=None, time_of=None):
@@ -419,6 +462,8 @@ def apply_fork(prof, fork, tracks, lane_w, ego_j=None, base_lanes=None, branch_p
                         sc_tail["m"] = b["m"]
         if ego_j is None:
             ego_j = b["m"] + b["n"] - 1                                  # unknown: assume the right-most lane
+        if k == 1:
+            ego_j = lanes_before_split(prof, k, fork, tracks, lane_w, ego_j)
     else:
         if base_lanes is None:
             return None
@@ -589,6 +634,26 @@ SIDEWAYS = 0.27              # tangent of the angle (15 deg) between camera and 
 FRAME_LANES = "ABCDEF"       # the answers of road_probes: 1 .. 5 lanes, 6 or more
 
 
+AHEAD_WINDOWS = 4            # a count from fewer windows is not used
+
+
+def lanes_seen_ahead(lane_rows, cam):
+    """{"lanes", "lanes_left", "windows", "p"} from the windows in which the camera looked along the road, for a video in which it mostly does not.
+    None when there are too few, or they do not agree."""
+    vx_ahead = lambda r: abs(float(r["vp"][0]) - 0.5 * cam.w) / cam.f <= SIDEWAYS
+    if abs(cam.vx - 0.5 * cam.w) / cam.f <= SIDEWAYS:
+        return None
+    rows = [r for r in lane_rows if r.get("vp") and r.get("probs") and r.get("lanes_left") is not None and vx_ahead(r)]
+    if len(rows) < AHEAD_WINDOWS:
+        return None
+    p = {k: sum(float(r["probs"].get(k, 0.0)) for r in rows) / len(rows) for k in rows[0]["probs"]}
+    best = max(p, key=p.get)
+    if p[best] < 0.45:
+        return None
+    return {"lanes": int(best), "lanes_left": round(sum(float(r["lanes_left"]) for r in rows) / len(rows), 2), "windows": len(rows),
+            "p": round(p[best], 2)}
+
+
 def doubt_lane_count(spec, scene, seen, traffic=None, turns=False):
     """Check the lane count measured on the road against what a look at whole frames says (`seen`: lanes, lane_probs). When the
     measurement contradicts itself or was made by a camera that looks to the side, and the frames say something else, their count is
@@ -617,6 +682,17 @@ def doubt_lane_count(spec, scene, seen, traffic=None, turns=False):
     text = "number of lanes: %s measured" % (str(counts[0]) if len(set(counts)) == 1 else "%d to %d" % (min(counts), max(counts)))
     if why:
         text += ", but " + " and ".join(why)
+    ahead = scene.get("lanes_ahead")
+    if ahead and why:
+        n = int(ahead["lanes"])
+        road["lane_profile"], road["lanes_per_direction"] = None, n
+        ego["lane_index"] = max(0, min(int(round(ahead["lanes_left"])), n - 1))
+        ego["lane"] = "right" if ego["lane_index"] == n - 1 else "left"
+        text += "; built with %d, as counted in the %d moments in which it looks ahead" % (n, ahead["windows"])
+        road.setdefault("unknown", []).append(text)
+        spec.setdefault("notes", []).append(text)
+        log(text)
+        return True
     n = int((seen or {}).get("lanes") or 0)
     use = bool(why and differs and n) and float(probs.get(FRAME_LANES[min(n, 6) - 1], 0.0)) >= 0.4
     if use:
@@ -665,6 +741,8 @@ def apply_paint(spec, scene):
         for tr in scene.get("tracks") or []:
             if tr.get("d"):
                 tr["d"] = [round(float(d) + e(float(s)), 2) for d, s in zip(tr["d"], tr["s"])]
+            for f in tr.get("frames") or []:                         # ... and the detections it came from
+                f["d"] = round(float(f["d"]) + e(float(f["s"])), 3)
     if split and split.get("lanes_left") and split.get("lanes_right"):
         left, right = split["lanes_left"], split["lanes_right"]
         other = "right" if split["ego_side"] == "left" else "left"
@@ -721,7 +799,7 @@ def add_lane_profile(spec, video, duration, t_crash=None, samples=None, step=0.5
         return samples
     t_v0, T = sim_window(spec)
     ev_m = spec.get("event") or {}
-    ego_hit_moving = (ev_m.get("type") == "collision" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
+    ego_hit_moving = (ev_m.get("type") == "collision" and ev_m.get("with", "ego") == "ego" and not ev_m.get("actor2_id") and spec["ego"].get("behavior") != "stopped")
     # Keep tracking up to +2.5 s past t_crash so converging_cutin_track sees the full impact window even if coarse
     # t_crash is slightly early, while capping BEV lane accumulation at +1.2 s so post-crash swerves don't distort lanes.
     post_pad = 1.5 if ego_hit_moving else 5.0
